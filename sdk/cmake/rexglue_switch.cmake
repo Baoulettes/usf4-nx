@@ -13,6 +13,14 @@ include_guard(GLOBAL)
 
 set(REXGLUE_SWITCH_NVK_SDK "" CACHE PATH
     "portlibs/switch directory of the Mesa Horizon SDK (static NVK driver)")
+if(NINTENDO_SWITCH2)
+    set(REXGLUE_SWITCH_NVK_SDK "${DEVKITPRO}/portlibs/switch2")  # OunceVK
+    set(_rex_nx_lib "${DEVKITPRO}/libounce/lib")
+    set(_rex_driver_deps z nx)  # OunceVK needs no expat
+else()
+    set(_rex_nx_lib "${DEVKITPRO}/libnx/lib")
+    set(_rex_driver_deps expat zstd z nx)
+endif()
 if(NOT EXISTS "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a")
     message(FATAL_ERROR
         "REXGLUE_SWITCH_NVK_SDK must point at <mesa-...-horizon-sdk>/opt/devkitpro/portlibs/switch "
@@ -30,15 +38,15 @@ if(NOT TARGET rex::nvk)
     target_link_directories(rexglue_switch_nvk INTERFACE
         "${REXGLUE_SWITCH_NVK_SDK}/lib"
         "${DEVKITPRO}/portlibs/switch/lib"
-        "${DEVKITPRO}/libnx/lib")
+        "${_rex_nx_lib}")
     # The driver by full path, not -lvulkan: the toolchain puts ${DEVKITPRO}/portlibs/switch/lib ahead of the SDK's
     # lib folder, and that folder holds an older generic libvulkan.a (Mesa 26.2.1). Every SA2 NRO up to 2026-10-06
     # silently linked it instead of REXGLUE_SWITCH_NVK_SDK's (nfsmw, Mesa 26.2.2), so the renderer's driver paths
     # (patch_nvk_set4, the nvk_switch_draw contract) stayed off. Found by banjo-nx; check the ELF with
     # `strings -n 8 out/nx/sa2 | grep -m1 "Mesa 26"`.
     target_link_libraries(rexglue_switch_nvk INTERFACE
-        "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a" expat zstd z nx
-        "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a" expat zstd z nx
+        "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a" ${_rex_driver_deps}
+        "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a" ${_rex_driver_deps}
         stdc++ m)
     target_link_options(rexglue_switch_nvk INTERFACE -pthread)
 endif()

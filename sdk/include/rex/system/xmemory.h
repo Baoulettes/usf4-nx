@@ -10,6 +10,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#if defined(__SWITCH2__)
+#include <rex/system/guest_translate_switch2.h>
+#endif
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -55,7 +58,11 @@ namespace rex::memory {
 /// Same raw arithmetic as recompiled code; no Memory* or heap lookup needed.
 template <typename T = u8*>
 inline T GuestPtr(u8* base, u32 guest_address) noexcept {
+  #if defined(__SWITCH2__)
+  return reinterpret_cast<T>(base + rex_s2_guest(guest_address));
+#else
   return reinterpret_cast<T>(base + guest_address + detail::PhysicalHostOffset(guest_address));
+#endif
 }
 
 class Memory;
@@ -153,7 +160,12 @@ class BaseHeap {
 
   template <typename T = uint8_t*>
   inline T TranslateRelative(size_t relative_address) const {
+#if defined(__SWITCH2__)
+    return reinterpret_cast<T>(membase_ + rex_s2_guest(static_cast<uint32_t>(
+                                              heap_base_ + host_address_offset_ + relative_address)));
+#else
     return reinterpret_cast<T>(membase_ + heap_base_ + host_address_offset_ + relative_address);
+#endif
   }
 
   // Disposes and decommits all memory and clears the page table.
@@ -385,7 +397,11 @@ class Memory {
   // Note that the contents at the specified host address are big-endian.
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) const {
+#if defined(__SWITCH2__)
+    uint8_t* host_address = virtual_membase_ + rex_s2_guest(guest_address);
+#else
     uint8_t* host_address = virtual_membase_ + guest_address;
+#endif
     const auto heap = LookupHeap(guest_address);
     if (heap) {
       host_address += heap->host_address_offset();
