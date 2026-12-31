@@ -1,6 +1,9 @@
 // Native graphics system (see me_native_system.cpp).
 #pragma once
 
+#include <cstddef>
+#include <functional>
+
 #include <memory>
 
 #include <rex/system/interfaces/graphics.h>
@@ -105,5 +108,11 @@ void NotifyRingProgress();
 // moved). For the game's D3D GPU waits (src/cpu/sa2_gpu_wait.cpp).
 uint32_t RingProgress();
 bool WaitRingProgress(uint32_t seen, uint32_t max_us);
+
+// USF4 : compile un conteneur inconnu et l'ajoute tout de suite à la bibliothèque (bloque l'appelant).
+void AddRuntimeShader(const uint8_t* container, size_t size);
+// `notify` est appelé au début de chaque compilation, depuis le fil qui compile.
+void SetShaderCompileNotifier(std::function<void()> notify);
+void ShaderCompileStatus(uint32_t& active, uint32_t& done);
 
 }  // namespace me::native

@@ -18,6 +18,8 @@
 #include "me/me_native_system.h"
 #include "sa2_capture.h"
 #include "usf4_script_input.h"
+#include "usf4_shader_boot.h"
+#include "usf4_shader_overlay.h"
 #include "usf4_snapshot.h"
 
 #if defined(USF4_BUILTIN_CONFIG)
@@ -104,6 +106,16 @@ class Usf4App : public rex::ReXApp {
   }
 
   // Test snapshots of the game image (usf4_snapshot_s), read from the presenter's guest output.
+  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+    me::native::SetShaderCompileNotifier([this, drawer] {
+      app_context().CallInUIThreadDeferred([this, drawer] {
+        if (!shader_overlay_) shader_overlay_ = new Usf4ShaderOverlay(drawer, &shader_overlay_);
+      });
+    });
+  }
+
+  Usf4ShaderOverlay* shader_overlay_ = nullptr;
+
   void OnPostSetup() override {
     // Every 10 s: how often each active enhancement was used (a log shows they really ran).
     sa2::enh::StartReport();

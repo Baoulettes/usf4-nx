@@ -343,8 +343,8 @@ if(REXGLUE_USE_VULKAN)
     # glslang/SPIRV - SPIR-V code generation for shader translation
     set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
     set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
-    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
-    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_HLSL ON CACHE BOOL "" FORCE)  # USF4 : shaders compilés sur la console
+    set(ENABLE_OPT ON CACHE BOOL "" FORCE)
     set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
     set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
     # Enable RTTI for spv::Builder inheritance in SpirvBuilder
@@ -357,6 +357,13 @@ if(REXGLUE_USE_VULKAN)
         # neither. The Unix one runs on libnx's pthreads (compiled and checked).
         set(UNIX 1)
     endif()
+    # spirv-opt, avant glslang qui le cherche comme cible (légalisation HLSL).
+    set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+    set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+    set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+    set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+    add_subdirectory(spirv-tools)
+
     add_subdirectory(glslang)
     if(REXGLUE_PLATFORM_SWITCH)
         unset(UNIX)

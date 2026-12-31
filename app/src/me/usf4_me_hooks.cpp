@@ -70,7 +70,7 @@ std::mutex g_dump_mutex;
 std::unordered_set<uint64_t> g_dumped;
 
 void DumpShaderBlob(const uint8_t* base, uint32_t blob_address, bool vertex) {
-  if (!REXCVAR_GET(usf4_dump_shaders) || !blob_address) {
+  if (!blob_address) {
     return;
   }
   const uint32_t header = Load32(base, blob_address + 4);
@@ -82,6 +82,11 @@ void DumpShaderBlob(const uint8_t* base, uint32_t blob_address, bool vertex) {
   }
   const uint8_t* blob = base + rex_s2_guest(blob_address);
   const size_t size = size_t(header) + ucode;
+   // USF4 : disponible avant le premier dessin, sans redémarrer.
+  me::native::AddRuntimeShader(blob, size);
+  if (!REXCVAR_GET(usf4_dump_shaders)) {
+    return;
+  }
   const uint64_t hash = XXH3_64bits(blob, size);
   {
     std::lock_guard lock(g_dump_mutex);

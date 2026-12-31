@@ -66,3 +66,4 @@ __pycache__/
 # --- Personal NRO icon (may be game artwork; used instead of app/icon.jpg when present) ---
 /app/icon_local.jpg
 app/icon.jpg
+/usf4-s2

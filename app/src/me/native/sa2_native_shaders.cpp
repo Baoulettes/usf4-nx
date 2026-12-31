@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <unordered_set>
 #include <chrono>
+#include <atomic>
+#include <deque>
+#include <mutex>
 #include <exception>
 #include <cstring>
 #include <map>
@@ -467,7 +470,10 @@ struct HashRawKey {
 
 struct ShadersNative::Data {
   sa2::native::LibraryShaders library;
-  std::vector<ShaderEntry> inputs;
+  std::deque<ShaderEntry> inputs;  // deque : un ajout ne déplace pas les entrées déjà rendues
+  std::deque<sa2::native::Shader> added;  // shaders ajoutés en cours de partie
+  mutable std::recursive_mutex mutex;
+  std::atomic<uint32_t> generation{0};
   std::unordered_map<const sa2::native::Shader*, uint32_t> per_shader;
   std::unordered_map<uint64_t, uint32_t> per_fingerprint;  // container XXH3 -> entries (PerFingerprint)
   // (vertices, words) -> candidate entries.
@@ -555,7 +561,6 @@ bool ShadersNative::Load(const std::filesystem::path& file, bool use_index) {
   const auto& shaders = d.library.shaders();
   uint32_t with_kill = 0, no_kill = 0;
   d.inputs.clear();
-  d.inputs.reserve(shaders.size());
   uint32_t vertex = 0, pixel = 0;
   for (uint32_t i = 0; i < shaders.size(); ++i) {
     ShaderEntry e;
@@ -621,6 +626,7 @@ bool ShadersNative::Load(const std::filesystem::path& file, bool use_index) {
 
 const ShaderEntry* ShadersNative::Identify(bool vertices,
                                                  std::span<const uint32_t> microcode) {
+  std::lock_guard<std::recursive_mutex> lock(data_->mutex);
   Data& d = *data_;
   ++d.stats.loads;
   const RawKey key{XXH3_64bits(microcode.data(), microcode.size_bytes()),
@@ -760,6 +766,7 @@ const ShaderEntry* ShadersNative::Identify(bool vertices,
 }
 
 const ShaderEntry* ShadersNative::IdentifyReordered(std::span<const uint32_t> microcode) {
+  std::lock_guard<std::recursive_mutex> lock(data_->mutex);
   Data& d = *data_;
   if (!g_vs_fetch_reorder.active || g_reorder_off.load(std::memory_order_relaxed) || !d.loaded || microcode.empty()) {
     return nullptr;
@@ -819,13 +826,18 @@ const ShaderEntry* ShadersNative::IdentifyReordered(std::span<const uint32_t> mi
 
 const ShaderEntry* ShadersNative::IdentifyContainer(
     std::span<const uint8_t> container) const {
+  std::lock_guard<std::recursive_mutex> lock(data_->mutex);
   const Data& d = *data_;
   if (!d.loaded) {
     return nullptr;
   }
   const sa2::native::Shader* shader = d.library.Search(container);
   if (!shader) {
-    return nullptr;
+    const auto added = d.per_fingerprint.find(XXH3_64bits(container.data(), container.size()));
+    if (added == d.per_fingerprint.end()) return nullptr;
+    const ShaderEntry& e = d.inputs[added->second];
+    const auto& o = e.shader->original;
+    return o.size() == container.size() && std::equal(o.begin(), o.end(), container.begin()) ? &e : nullptr;
   }
   const auto it = d.per_shader.find(shader);
   return it != d.per_shader.end() ? &d.inputs[it->second] : nullptr;
@@ -833,6 +845,7 @@ const ShaderEntry* ShadersNative::IdentifyContainer(
 
 // Entries are in library order (Load), with gaps where a container was skipped.
 const ShaderEntry* ShadersNative::PerNumber(uint32_t number) const {
+  std::lock_guard<std::recursive_mutex> lock(data_->mutex);
   const Data& d = *data_;
   if (!d.loaded) {
     return nullptr;
@@ -843,6 +856,7 @@ const ShaderEntry* ShadersNative::PerNumber(uint32_t number) const {
 }
 
 const ShaderEntry* ShadersNative::PerFingerprint(uint64_t fingerprint) const {
+  std::lock_guard<std::recursive_mutex> lock(data_->mutex);
   const Data& d = *data_;
   if (!d.loaded || !fingerprint) {
     return nullptr;
@@ -865,7 +879,7 @@ sa2::native::StatsPreload ShadersNative::PreloadSpirv(std::span<const uint64_t> 
   shaders.reserve(fingerprints.size());
   for (uint64_t fingerprint : fingerprints) {
     if (const ShaderEntry* e = PerFingerprint(fingerprint)) {
-      shaders.push_back(e->shader);
+      if (e->shader->indexed()) shaders.push_back(e->shader);
     }
   }
   return d.library.Preload(std::move(shaders), stop);
@@ -873,6 +887,44 @@ sa2::native::StatsPreload ShadersNative::PreloadSpirv(std::span<const uint64_t> 
 
 const char* UsageName(uint8_t usage) {
   return kUses[usage & 0xF];
+}
+
+uint32_t ShadersNative::Generation() const {
+  return data_->generation.load(std::memory_order_acquire);
+}
+
+const ShaderEntry* ShadersNative::Add(std::vector<uint8_t> container, std::vector<uint32_t> spirv) {
+  Data& d = *data_;
+  std::lock_guard<std::recursive_mutex> lock(d.mutex);
+  const uint64_t fingerprint = XXH3_64bits(container.data(), container.size());
+  if (auto it = d.per_fingerprint.find(fingerprint); it != d.per_fingerprint.end()) return &d.inputs[it->second];
+  sa2::native::Shader& shader = d.added.emplace_back();
+  shader.original = std::move(container);
+  shader.spirv = std::move(spirv);
+  shader.fingerprint = fingerprint;
+  shader.vertices = (shader.original[3] & 1) != 0;
+  ShaderEntry e;
+  e.shader = &shader;
+  e.number = d.inputs.empty() ? 0 : d.inputs.back().number + 1;
+  if (const char* reason = Read(shader, e)) {
+    REXLOG_WARN("[native] shaders: conteneur ajouté ignoré : {}", reason);
+    d.added.pop_back();
+    return nullptr;
+  }
+  if (!e.vertices) {
+    e.kills = sa2::native::CountKillsSpirv(shader.spirv);
+    e.discards = e.kills != 1;
+  }
+  const uint32_t index = uint32_t(d.inputs.size());
+  d.candidates[{e.vertices, uint32_t(e.microcode.size())}].push_back(index);
+  d.per_shader[&shader] = index;
+  d.per_fingerprint.emplace(fingerprint, index);
+  d.inputs.push_back(std::move(e));
+  d.cache.clear();  // les réponses « inconnu » ne valent plus
+  d.reorder_cache.clear();
+  d.loaded = true;
+  d.generation.fetch_add(1, std::memory_order_release);
+  return &d.inputs.back();
 }
 
 StatsShaders ShadersNative::Stats() const {

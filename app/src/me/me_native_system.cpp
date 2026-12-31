@@ -10,6 +10,11 @@
 #include <rex/system/guest_translate_switch2.h>
 #include "cpu/sa2_enhancements.h"
 #include "me_native_system.h"
+#include "native/usf4_shader_compile.h"
+#include <shared_mutex>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #include "sa2_api.h"
 #include "sa2_render_mode.h"
 #include <rex/platform.h>
@@ -845,6 +850,10 @@ uint64_t CodeHash(const uint8_t* big_endian, uint32_t words) {
 // Whole-library index by unmasked microcode (host order), unique hashes only: for immediate loads of
 // shaders the game never binds through the device (Direct3D's own clear/copy shaders).
 std::unordered_map<uint64_t, const sa2::native::ShaderEntry*> g_library_by_code;
+std::shared_mutex g_library_by_code_mutex;  // USF4 : l'index grandit en cours de partie
+sa2::native::ShadersNative* g_runtime_library = nullptr;
+std::function<void()> g_compile_notify;
+std::atomic<uint32_t> g_compile_active{0}, g_compile_done{0};
 
 bool OriginalMicrocode(const sa2::native::ShaderEntry& entry, uint32_t& virtual_size,
                        uint32_t& offset, uint32_t& bytes, std::vector<uint32_t>* words = nullptr) {
@@ -920,6 +929,8 @@ void DumpMissingImmediate(const sa2::native::ShadersNative& library, bool vertex
     rex::memory::store_and_swap<uint32_t>(container.data() + best_vsize + best_offset + i * 4,
                                           microcode[i]);
   }
+  me::native::AddRuntimeShader(container.data(), container.size());
+  if (!folder || !*folder) return;
   std::error_code ec;
   std::filesystem::create_directories(folder, ec);
   const uint64_t h = XXH3_64bits(container.data(), container.size());
@@ -1045,6 +1056,7 @@ const sa2::native::ShaderEntry* ByCode(const std::vector<uint32_t>& microcode, b
     if (it != g_by_code.end()) entry = it->second;
   }
   if (!entry) {
+    std::shared_lock<std::shared_mutex> code_lock(g_library_by_code_mutex);
     auto it = g_library_by_code.find(h ^ (vertex ? 1 : 0));
     if (it != g_library_by_code.end()) entry = it->second;
   }
@@ -1149,14 +1161,17 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     const char* lib = std::getenv("SA2_SHADER_LIBRARY");
     const auto lib_path = lib && *lib ? std::filesystem::path(lib)
                                       : rex::filesystem::GetExecutableFolder() / "sa2_shaders.mesp";  // sa2-nx
-    if (shaders_.Load(lib_path, REXCVAR_GET(sa2_shaders_index))) {
-      sa2::native::g_active_library = &shaders_;
+    const bool has_library = shaders_.Load(lib_path, REXCVAR_GET(sa2_shaders_index));
+    if (has_library) {
       BuildLibraryCodeIndex(shaders_);
-      g_library.store(&shaders_, std::memory_order_release);
       REXLOG_INFO("[native] shader library {}", lib_path.string());
     } else {
-      REXLOG_WARN("[native] no shader library at {}: nothing will be drawn", lib_path.string());
+      REXLOG_WARN("[native] no shader library at {}: shaders are compiled as the game creates them", lib_path.string());
     }
+    // USF4 : branchée même vide, AddRuntimeShader la remplit.
+    sa2::native::g_active_library = &shaders_;
+    g_library.store(&shaders_, std::memory_order_release);
+    g_runtime_library = &shaders_;
     start_ = last_report_ = Clock::now();
     vblank_thread_ = rex::system::object_ref<rex::system::XHostThread>(new rex::system::XHostThread(
         kernel_state_, 128 * 1024, 0, [this]() { return VblankLoop(); }));
@@ -2704,6 +2719,12 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     // address, gets the entry identified before; the draw-time guard still checks it against this microcode.
     const uint64_t memo_hash = XXH3_64bits(microcode_.data(), microcode_.size() * sizeof(uint32_t));
     const uint64_t memo_key = memo_hash ^ (uint64_t(type) << 63) ^ (uint64_t(microcode_.size()) << 40);
+    if (const uint32_t generation = shaders_.Generation(); generation != seen_generation_) {
+      seen_generation_ = generation;
+      identity_memo_.clear();
+      identity_memo_valid_ = false;
+      vs_reorder_memo_keys_.clear();
+    }
     if (REXCVAR_GET(sa2_native_identity_memo)) {
       const auto it = identity_memo_.find(memo_key);
       if (it != identity_memo_.end()) {
@@ -3257,6 +3278,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   uint64_t multi_rect_proven_ = 0;
   std::unordered_map<uint64_t, const sa2::native::ShaderEntry*> identity_memo_;
   uint64_t identity_memo_hits_ = 0;
+  uint32_t seen_generation_ = 0;
   uint64_t exact_edges_ = 0;
   uint32_t edges_traces_ = 0, alias_traces_ = 0, traces_depth_ = 0;
   std::array<uint64_t, 3> multi_rect_rejects_{};  // estimator, overwrite proof, slot mismatch
@@ -4315,6 +4337,7 @@ void NoteShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
         uint64_t(physical_offset) + shader_bytes <= physical_size) {
       const uint64_t code = CodeHash(container.data() + virtual_size + physical_offset,
                                      shader_bytes / 4) ^ (vertex ? 1ull : 0ull);
+      std::shared_lock<std::shared_mutex> code_lock(g_library_by_code_mutex);
       if (auto it = g_library_by_code.find(code); it != g_library_by_code.end()) {
         entry = it->second;
         REXLOG_INFO("[native] shader object {:08X} matched register-linked {} n{} by microcode",
@@ -4531,6 +4554,104 @@ bool RingIdle() {
   // The ring's position modulo its size equals the published write pointer's (both are word indices in the ring).
   if (!g_native_active.load(std::memory_order_acquire)) return true;
   return g_ring_processed.load(std::memory_order_acquire) == g_ring_published.load(std::memory_order_acquire);
+}
+
+void SetShaderCompileNotifier(std::function<void()> notify) { g_compile_notify = std::move(notify); }
+
+void ShaderCompileStatus(uint32_t& active, uint32_t& done) {
+  active = g_compile_active.load();
+  done = g_compile_done.load();
+}
+
+namespace {
+struct RuntimeCompile {
+  std::vector<uint8_t> container;
+  std::vector<uint32_t> spirv;
+  std::string error;
+  bool ok = false;
+};
+void* RunRuntimeCompile(void* argument) {
+  auto& job = *static_cast<RuntimeCompile*>(argument);
+  job.ok = usf4::shaders::Compile(job.container, job.spirv, job.error);
+  return nullptr;
+}
+}  // namespace
+
+namespace {
+// Journal des compilations en direct, refait à chaque lancement et fermé après chaque ligne.
+void RuntimeLog(const std::string& line) {
+  static std::mutex mutex;
+  static bool started = false;
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto path = (rex::filesystem::GetExecutableFolder() / "shader_runtime.log").string();
+  if (std::FILE* f = std::fopen(path.c_str(), started ? "ab" : "wb")) {
+    std::fprintf(f, "%s\n", line.c_str());
+    std::fclose(f);
+    started = true;
+  }
+}
+}  // namespace
+
+void AddRuntimeShader(const uint8_t* data, size_t size) {
+  sa2::native::ShadersNative* library = g_runtime_library;
+  if (!library || size < 28) return;
+  static std::mutex mutex;
+  static std::unordered_set<uint64_t> refused;
+  std::lock_guard<std::mutex> lock(mutex);
+  RuntimeCompile job;
+  job.container.assign(data, data + size);
+  const uint64_t hash = XXH3_64bits(data, size);
+  if (library->IdentifyContainer(job.container) || refused.count(hash)) return;
+
+  const std::string name = fmt::format("{} {:016x}", (data[3] & 1) ? "vs" : "ps", hash);
+  RuntimeLog("compile " + name);
+  ++g_compile_active;
+  if (g_compile_notify) g_compile_notify();
+  static std::once_flag initialized;
+  std::call_once(initialized, usf4::shaders::CompilerInit);
+  // Les fils du jeu ont de petites piles : la compilation a le sien.
+#ifdef _WIN32
+  RunRuntimeCompile(&job);
+#else
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 2u << 20);
+  pthread_t thread;
+  if (pthread_create(&thread, &attr, RunRuntimeCompile, &job) == 0) {
+    pthread_join(thread, nullptr);
+  } else {
+    job.error = "impossible de créer le fil de compilation";
+  }
+  pthread_attr_destroy(&attr);
+#endif
+
+  const sa2::native::ShaderEntry* entry =
+      job.ok ? library->Add(std::move(job.container), std::move(job.spirv)) : nullptr;
+  if (entry) {
+    const auto& o = entry->shader->original;
+    const uint32_t vsize = rex::memory::load_and_swap<uint32_t>(o.data() + 4);
+    const uint32_t sh = rex::memory::load_and_swap<uint32_t>(o.data() + 24);
+    if (sh + 8 <= vsize && vsize <= o.size()) {
+      const uint32_t off = rex::memory::load_and_swap<uint32_t>(o.data() + sh);
+      const uint32_t bytes = rex::memory::load_and_swap<uint32_t>(o.data() + sh + 4);
+      if (bytes && size_t(vsize) + off + bytes <= o.size()) {
+        const uint64_t code = CodeHash(o.data() + vsize + off, bytes / 4) ^ (entry->vertices ? 1 : 0);
+        std::unique_lock<std::shared_mutex> code_lock(g_library_by_code_mutex);
+        g_library_by_code.emplace(code, entry);
+      }
+    }
+    if (entry->vertices && vsize <= o.size()) {
+      std::lock_guard<std::mutex> address_lock(g_by_address_mutex);
+      if (g_vs_by_virtual_built) g_vs_by_virtual.emplace(XXH3_64bits(o.data(), vsize), entry);
+    }
+    ++g_compile_done;
+    RuntimeLog("ok      " + name + " (total " + std::to_string(g_compile_done.load()) + ")");
+  } else {
+    RuntimeLog("REFUSE  " + name + " : " + (job.ok ? std::string("conteneur illisible") : job.error.substr(0, 400)));
+    refused.insert(hash);
+    REXLOG_WARN("[shaders] {:016x} non compilé : {}", hash, job.error);
+  }
+  --g_compile_active;
 }
 
 void SetDeviceShaderOffsets(uint32_t vertex_shader_offset, uint32_t pixel_shader_offset) {

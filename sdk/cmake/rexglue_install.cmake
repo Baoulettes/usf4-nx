@@ -23,6 +23,7 @@ set(REXGLUE_INSTALL_TARGETS
 if(REXGLUE_USE_VULKAN)
     list(APPEND REXGLUE_INSTALL_TARGETS
         SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler  # glslang
+        SPIRV-Tools-opt SPIRV-Tools-static  # spirv-opt, lié par SPIRV
         spirv-tools-headers
     )
 endif()

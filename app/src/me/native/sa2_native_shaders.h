@@ -124,6 +124,11 @@ class ShadersNative {
 
   StatsShaders Stats() const;
 
+  // USF4 : ajoute un shader compilé en cours de partie. Les pointeurs déjà rendus restent valides.
+  // nullptr si le conteneur est illisible ; l'entrée existante s'il est déjà connu.
+  const ShaderEntry* Add(std::vector<uint8_t> container, std::vector<uint32_t> spirv);
+  uint32_t Generation() const;  // change à chaque Add (pour vider les mémos « inconnu »)
+
  private:
   struct Data;
   std::unique_ptr<Data> data_;

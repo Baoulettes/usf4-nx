@@ -23,8 +23,8 @@ usf4_button_icons = "switch"
 # Game frame rate in the log every 5 s (src/usf4_frame_counter.cpp).
 usf4_fps_log = false
 
-usf4_dump_shaders = false
-sa2_shader_misses = "misses"
+usf4_dump_shaders = true
+sa2_shader_misses = "dumps"
 
 # The renderer's enhancements (sa2-nx docs/enhancements.md), as on PC: every key is on unless listed here.
 sa2_cpu_enhancements = true

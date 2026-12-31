@@ -37,6 +37,8 @@ set(USF4_SOURCES
     src/main.cpp
     # Linux: logs fatal host signals the SDK does not report (illegal instruction, ...) with the executable offset.
     src/usf4_crash_log.cpp
+    # Construit sa2_shaders.mesp au démarrage (shaders compilés sur la console).
+    src/usf4_shader_boot.cpp
     # Still snapshots of the game image for testing (cvar usf4_snapshot_s).
     src/usf4_snapshot.cpp
     # Scripted gamepad on player 1 for automated tests (cvars usf4_input_script, usf4_input_script_file).
@@ -107,6 +109,8 @@ if(EXISTS "${USF4_FLAVOR_FILE}")
 endif()
 set_source_files_properties(src/cpu/sa2_enhancements.cpp PROPERTIES
     COMPILE_DEFINITIONS "SA2_BUILD_FLAVOR=\"${USF4_BUILD_FLAVOR}\"")
+
+include(cmake/usf4_shader_compiler.cmake)
 
 # Link the SDK. Stage 3 draws with ReXGlue's Xenos GPU emulation; the native renderer replaces it in stage 4.
 rexglue_setup_target(usf4 GPU_PLUGINS xenos)
