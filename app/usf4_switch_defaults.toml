@@ -4,17 +4,27 @@
 # The native Vulkan renderer (NVK); the emulated GPU is far too slow on the console.
 sa2_renderer_native = true
 # 0.7.6: render at 960x540 by default, handheld and docked (scaled up to the screen); usf4.toml may raise it.
-sa2_render_height_handheld = 540
-sa2_render_height_docked = 540
-sa2_shader_misses = ""
+sa2_render_height_handheld = 1080
+sa2_render_height_docked = 1080
+
+#Language : 1 ENG, 2 JPN, 3 DE, 4 FRE, 5 Spanish, 6 Italian
+user_language = 1
 
 # First console builds: keep a log on the SD card (sdmc:/switch/usf4-nx/logs) to diagnose boots. sa2-nx's release
 # turns it off ("off", false) once the port is stable.
 log_level = "info"
 log_to_file = true
 
+# Single Joy-Cons are held sideways, one per player.
+input_joycon_sideways = true
+# Button prompts in the menus: "switch" shows Switch buttons (by position with input_xbox_layout), "xbox" the game's own.
+usf4_button_icons = "switch"
+
 # Game frame rate in the log every 5 s (src/usf4_frame_counter.cpp).
 usf4_fps_log = true
+
+usf4_dump_shaders = true
+sa2_shader_misses = "misses"
 
 # The renderer's enhancements (sa2-nx docs/enhancements.md), as on PC: every key is on unless listed here.
 sa2_cpu_enhancements = true
@@ -24,7 +34,7 @@ sa2_noncpu_enhancements = true
 # folder on the first boot) would be a second 7.7 GB copy on the card, more than FAT32's 4 GB per file, and USF4's
 # data is already a few large archives (battle.eaf 2.8 GB, ...), so it would save few file opens. A pack made on the
 # PC (tools/build_asset_pack.py) is still used if present, on an exFAT card.
-asset_pack_build = false
+asset_pack_build = true
 
 # Profiling build (0.2.0): GPU time per pass category in the log (EDRAM transfers, scene, copies, ...), and CPU stack
 # samples of the game threads in logs/rex/rex_profile.log. Both cost a little; off since 0.6.8 (one GPU mark per

@@ -1,8 +1,21 @@
 <p align="center"><img src="app/icon.jpg" width="128" alt="usf4-nx icon"></p>
 
-# usf4-nx
+# Based on : 
 
-A static recompilation of **Ultra Street Fighter IV** (Xbox 360, title 434307FC) for PC and Nintendo Switch, made with
+[sa2-nx](https://github.com/Thorhax/usf4-nx) (`Thorhax/usf4-nx`).
+
+# Todo :
+1. Fix thorhax_intro not playing.
+2. Shader compilation in runtime.
+3. Optimisation to achieve 60 fps at 1080p (right now it is playable but in few stage it has tiny slowdown).
+4. Switch button prompt.
+5. Configuration management (language change for exemple).
+6. Remove menu entry that not needed (like check storage/upload to youtube with a configration toggle).
+7. Reduce NRO file size.
+
+# usf4-nx 2
+
+A static recompilation of **Ultra Street Fighter IV** (Xbox 360, title 434307FC) for PC and Nintendo Switch 2, made with
 the ReXGlue SDK. It follows the method of
 [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx) (`docs/porting-a-360-game-prompt.md`).
 
@@ -12,13 +25,11 @@ your own disc.
 
 ## Status
 
-- **PC (Windows):** boots, menus and fights work with the native Vulkan renderer at 60 fps.
-- **Switch (Atmosphère, homebrew NRO):** fights hold 60 fps at 540p with CPU 1785 MHz and GPU 768 MHz, the top
-  docked-mode clocks (set with sys-clk; tested with memory at 2700 MHz). Video clip recording is turned off.
+- **Switch 2 (homebrew NRO):** fights hold 50 fps at 1080p no any clocks modification.
 
 Version history, measurements and every finding: [docs/usf4-notes.md](docs/usf4-notes.md).
 
-## How to install (Switch)
+## How to install (Switch 2)
 
 1. Open the installer page: **https://thorhax.github.io/usf4-nx-installer/**
 2. Choose your game's disc image (a plain `.iso` of the Xbox 360 disc, about 8.7 GB, not a compressed CCI/GOD/ZAR
@@ -26,11 +37,12 @@ Version history, measurements and every finding: [docs/usf4-notes.md](docs/usf4-
    and your game files never leave your computer: the page checks your copy, downloads the Switch build from this
    repository's releases, and makes the shaders and the game folder from your files.
 3. Extract the downloaded `usf4-nx.zip` (about 8 GB) into `sdmc:/switch/`.
+4. Rename folded "usf4-nx" -> "usf4-nx2"
+5. Replace NRO with the one provided in release.
 
-Your `usf4-nx` folder then holds `usf4.nro`, `LICENSES.txt`, the shader package (`sa2_shaders.mesp` + `.idx`) and the
-game files in `game_root/`. Start `usf4.nro` with a title takeover (hold **R** while launching an installed game) or a
-forwarder with full memory; the album applet does not give the game enough memory. The game writes `usf4.toml` (your
-settings) at its first start.
+Your `usf4-nx2` folder then holds `usf4.nro`, `LICENSES.txt`, the shader package (`sa2_shaders.mesp` + `.idx`) and the
+game files in `game_root/`. Start `usf4.nro` with a title takeover (hold **R** while launching an installed game) 
+The game writes `usf4.toml` (your settings) at its first start.
 
 **Updating:** open the installer page again and press **Create usf4-nx-update.zip**: it only holds the new NRO and the
 shaders. Extract it over your folder; your settings and game files stay.

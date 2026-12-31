@@ -172,7 +172,11 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_STORE_D_U32(r, d, y) REX_STORE_U32((u32)(r) + (d), y)
 #define REX_STORE_D_U64(r, d, y) REX_STORE_U64((u32)(r) + (d), y)
 #else
+#if defined(__SWITCH2__)
+#define REX_ADDR_D(r, d) (base + rex_s2_guest((u32)(r) + (u32)(int32_t)(d)))
+#else
 #define REX_ADDR_D(r, d) (base + (uint64_t)(u32)(r) + (int64_t)(d))
+#endif
 #define REX_LOAD_D_U8(r, d) (*(volatile u8*)REX_ADDR_D(r, d))
 #define REX_LOAD_D_U16(r, d) __builtin_bswap16(*(volatile u16*)REX_ADDR_D(r, d))
 #define REX_LOAD_D_U32(r, d) __builtin_bswap32(*(volatile u32*)REX_ADDR_D(r, d))

@@ -1137,6 +1137,7 @@ void ProfilerMain(void*) {
 
 /* Priority 102: after switch_crash_hooks.c, before the SDK. */
 __attribute__((constructor(102))) void StartProfiler() {
+  #if !REX_PLATFORM_SWITCH //Crash the switch 2.
   g_base = reinterpret_cast<u64>(&_start);
   MemoryInfo mi;
   u32 page_info = 0;
@@ -1152,6 +1153,7 @@ __attribute__((constructor(102))) void StartProfiler() {
                                       -2))) {
     threadStart(&g_thread);
   }
+  #endif
 }
 
 }  // namespace

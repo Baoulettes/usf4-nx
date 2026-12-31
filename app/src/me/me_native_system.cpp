@@ -7,6 +7,7 @@
 //
 // The app uses it when sa2_renderer_native is true (see sa2_app.h).
 
+#include <rex/system/guest_translate_switch2.h>
 #include "cpu/sa2_enhancements.h"
 #include "me_native_system.h"
 #include "sa2_api.h"
@@ -504,9 +505,9 @@ inline void Bump(std::atomic<uint64_t>& c, uint64_t n) { c.store(c.load(std::mem
 
 inline uint8_t* Guest(uint8_t* base, uint32_t address) {
 #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
-  return base + address + (address >= 0xE0000000u ? 0x1000u : 0u);  // the generated code's REX_PHYS_HOST_OFFSET
+  return base + rex_s2_guest(address);
 #else
-  return base + address;
+  return base + rex_s2_guest(address);
 #endif
 }
 
@@ -647,7 +648,7 @@ int Take(const uint8_t* base, uint32_t device, uint64_t n) {
   if (g_free.empty()) return -1;  // the ring is far behind, or records were dropped unpaired: skip this draw
   const int slot = g_free.back();
   g_free.pop_back();
-  std::memcpy(g_slots[slot].data(), base + device, kDeviceBytes);
+  std::memcpy(g_slots[slot].data(), base + rex_s2_guest(device), kDeviceBytes);
   ++g_taken;
   return slot;
 }
@@ -4159,13 +4160,13 @@ static std::array<std::atomic<uint32_t>, 512> g_finished_shared{};
 
 // banjo-nx: host pointer of a guest virtual address in a physical-memory view (the shader microcode, 0xA0000000 and
 // up). On the Switch and on macOS the views map 1:1 onto `base`; on Windows the SDK shifts the 0xE0000000 view by
-// 0x1000 (its 64 KB allocation granularity), so `base + address` reads the wrong bytes there. TranslateVirtual
+// 0x1000 (its 64 KB allocation granularity), so `base + rex_s2_guest(address)` reads the wrong bytes there. TranslateVirtual
 // applies each heap's offset.
 static const uint8_t* GuestPhysicalView(const uint8_t* base, uint32_t address) {
 #if defined(_WIN32)
   return rex::system::kernel_state()->memory()->TranslateVirtual(address);
 #else
-  return base + address;
+  return base + rex_s2_guest(address);
 #endif
 }
 
@@ -4180,7 +4181,7 @@ bool ShaderObjectsFinished(uint32_t vs, uint32_t ps) {
 
 void NoteShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
   const sa2::native::ShadersNative* library = g_library.load(std::memory_order_acquire);
-  auto load32 = [base](uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); };
+  auto load32 = [base](uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(a)); };
   bool trace_this = false;  // sa2-nx diagnostic: log the path taken for the first objects
   // sa2_cpu_note_shader_fast: once the 32 traced objects are logged the set cannot change, so the mutex is skipped.
   // Round 3: SA2 binds fewer than 32 distinct objects, so the set never filled and every call still took the mutex
@@ -4291,7 +4292,7 @@ void NoteShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
     return;
   }
   std::vector<uint8_t> container(virtual_size + physical_size);
-  std::memcpy(container.data(), base + header, virtual_size);
+  std::memcpy(container.data(), base + rex_s2_guest(header), virtual_size);
   std::memcpy(container.data() + virtual_size, GuestPhysicalView(base, microcode), physical_size);
   const sa2::native::ShaderEntry* entry = library->IdentifyContainer(container);
   if (!entry && vertex) {
@@ -4560,15 +4561,15 @@ void NoteDrawCall(const uint8_t* base, uint32_t device, uint32_t type, uint32_t 
   // no ring draw could be paired by address.
   if (device < 0x40000000 || device >= 0x7F000000) return;
   const uint32_t vs =
-      rex::memory::load_and_swap<uint32_t>(base + device + g_device_vs_offset.load(std::memory_order_relaxed));
+      rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + g_device_vs_offset.load(std::memory_order_relaxed));
   const uint32_t ps =
-      rex::memory::load_and_swap<uint32_t>(base + device + g_device_ps_offset.load(std::memory_order_relaxed));
+      rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + g_device_ps_offset.load(std::memory_order_relaxed));
   if (!ShaderObjectsFinished(vs, ps)) {
     NoteShaderObject(base, vs, true);
     NoteShaderObject(base, ps, false);
   }
   const uint64_t n = g_draw_records.fetch_add(1, std::memory_order_relaxed);
-  const uint32_t start = rex::memory::load_and_swap<uint32_t>(base + device + 48) & 0x1FFFFFFFu;
+  const uint32_t start = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 48) & 0x1FFFFFFFu;
   DrawRecord record{type, r5, r6, r7, vs, ps, start};
   record.device = device;
   if (REXCVAR_GET(sa2_api_discover_draws) > 0) [[unlikely]] record.snapshot = discover::Take(base, device, n);
@@ -4600,9 +4601,9 @@ DrawDirect BeginDrawDirect(const uint8_t* base, uint32_t device) {
       !g_native_active.load(std::memory_order_acquire) || device < 0x40000000 || device >= 0x7F000000)
     return d;
   d.device = device;
-  d.start = rex::memory::load_and_swap<uint32_t>(base + device + 48);  // the last word written so far
-  d.limit = rex::memory::load_and_swap<uint32_t>(base + device + 52);
-  d.soft_limit = rex::memory::load_and_swap<uint32_t>(base + device + 56);
+  d.start = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 48);  // the last word written so far
+  d.limit = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 52);
+  d.soft_limit = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 56);
   d.submissions = direct::g_wptr_writes.load(std::memory_order_relaxed);
   // sa2_cpu_direct_flush: this call's flush functions may write its record (FlushRunsDirect). g_marking is one flag, so
   // only one thread may draw this way: a second one turns the native flush off for good.
@@ -4727,25 +4728,25 @@ bool FlushCheck(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t shadow
   if (!scratch) scratch = rex::system::kernel_state()->memory()->SystemHeapAlloc(kCopy + kBuffer, 0x1000);
   if (!scratch || shadow - device >= kCopy) return true;  // nothing to check against
   const uint32_t copy = scratch, buffer = scratch + kCopy;
-  std::memcpy(base + copy, base + device, kCopy);
-  rex::memory::store_and_swap<uint32_t>(base + copy + 48, buffer);
-  rex::memory::store_and_swap<uint32_t>(base + copy + 52, buffer + kBuffer - 4096);
-  rex::memory::store_and_swap<uint32_t>(base + copy + 56, buffer + kBuffer - 4096);
+  std::memcpy(base + rex_s2_guest(copy), base + rex_s2_guest(device), kCopy);
+  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(copy) + 48, buffer);
+  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(copy) + 52, buffer + kBuffer - 4096);
+  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(copy) + 56, buffer + kBuffer - 4096);
   uint8_t before[kMasks];
-  std::memcpy(before, base + copy, kMasks);
+  std::memcpy(before, base + rex_s2_guest(copy), kMasks);
   const PPCContext saved = ctx;
   ctx.r3.u64 = copy;
   if (kind != FlushKind::kFetch) ctx.r6.u64 = copy + (shadow - device);  // the fetch flush takes its shadow from r3
   original(ctx, base);
-  const uint32_t last = rex::memory::load_and_swap<uint32_t>(base + copy + 48);
-  std::memcpy(before + 48, base + copy + 48, 4);  // the write pointer moves: not compared
+  const uint32_t last = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(copy) + 48);
+  std::memcpy(before + 48, base + rex_s2_guest(copy) + 48, 4);  // the write pointer moves: not compared
   ctx = saved;
   const char* diff = nullptr;
   uint32_t diff_offset = 0, diff_before = 0, diff_after = 0;
   for (uint32_t i = 0; i < kMasks; i += 4) {
     uint32_t x, y;
     std::memcpy(&x, before + i, 4);
-    std::memcpy(&y, base + copy + i, 4);
+    std::memcpy(&y, base + rex_s2_guest(copy) + i, 4);
     if (x != y) {
       diff = "the original changed a dirty mask or a limit";
       diff_offset = i;
@@ -4797,8 +4798,8 @@ bool FlushRunsDirect(PPCContext& ctx, uint8_t* base, uint32_t device, uint64_t m
   const uint32_t per_bit = kind == FlushKind::kConstants ? 16 : kind == FlushKind::kFetch ? 6 : 1;
   // The original's fast path, followed on paper: every run must fit where it checks (the slow path makes room, may
   // submit, and the fetch flush then ends with other values), and the placeholder must fit too.
-  const uint32_t wptr = rex::memory::load_and_swap<uint32_t>(base + device + 48);
-  const uint32_t limit = rex::memory::load_and_swap<uint32_t>(base + device + 52);
+  const uint32_t wptr = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 48);
+  const uint32_t limit = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 52);
   if (!(wptr + 12 < limit)) {
     Bump(g_flush_slow, 1);
     return false;
@@ -4898,7 +4899,7 @@ bool FlushRunsDirect(PPCContext& ctx, uint8_t* base, uint32_t device, uint64_t m
   rex::memory::store_and_swap<uint32_t>(nop, kFlushHeader);
   rex::memory::store_and_swap<uint32_t>(nop + 4, kFlushMagic);
   rex::memory::store_and_swap<uint32_t>(nop + 8, f->spots);
-  rex::memory::store_and_swap<uint32_t>(base + device + 48, wptr + 12);
+  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(device) + 48, wptr + 12);
   ++f->spots;
   f->size = end_ops;
   Bump(g_flush_calls[int(kind)], 1);
@@ -4950,9 +4951,9 @@ void EndDrawDirect(uint8_t* base, const DrawDirect& d) {
     Bump(g_skip_submitted, 1);
     return;
   }
-  const uint32_t end = rex::memory::load_and_swap<uint32_t>(base + d.device + 48);  // the last word written
-  if (rex::memory::load_and_swap<uint32_t>(base + d.device + 52) != d.limit ||
-      rex::memory::load_and_swap<uint32_t>(base + d.device + 56) != d.soft_limit) {  // another segment
+  const uint32_t end = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(d.device) + 48);  // the last word written
+  if (rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(d.device) + 52) != d.limit ||
+      rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(d.device) + 56) != d.soft_limit) {  // another segment
     Bump(g_skip_segment, 1);
     return;
   }

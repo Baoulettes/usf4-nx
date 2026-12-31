@@ -21,6 +21,7 @@
 // WHY IT IS EXACT: the game reads the same memory and takes the same decisions; it only reaches them later, by at most
 //   one wake-up latency (or max_us when the wake-up comes from something the ring does not report).
 // RISK: a wait whose condition changes without ring progress or an interrupt gains up to max_us per iteration.
+#include <rex/system/guest_translate_switch2.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -52,14 +53,7 @@ constexpr uint64_t kIterationHash = 0x142E8261D1F076A1ull;
 constexpr uint32_t kDeviceReadPointerWord = 11024;  // address of the word the GPU writes the read pointer back to
 constexpr uint32_t kDeviceState = 11069;            // bit 0x02: GPU declared hung
 
-inline uint32_t PhysOff(uint32_t a) {
-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
-  return a >= 0xE0000000u ? 0x1000u : 0u;
-#else
-  (void)a;
-  return 0u;
-#endif
-}
+inline int64_t PhysOff(uint32_t a) { return (int64_t)rex_s2_guest(a) - (int64_t)a; }
 inline uint32_t Ld32(const uint8_t* base, uint32_t a) {
   uint32_t v;
   std::memcpy(&v, base + a + PhysOff(a), 4);

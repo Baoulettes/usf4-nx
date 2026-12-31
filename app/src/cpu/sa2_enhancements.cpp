@@ -1,4 +1,5 @@
 // Sonic Adventure 2: the switchable enhancements (see sa2_enhancements.h).
+#include <rex/system/guest_translate_switch2.h>
 #include "sa2_enhancements.h"
 
 #include <chrono>
@@ -153,7 +154,7 @@ void Resolve() {
 
 bool GuestCodeMatches(const uint8_t* base, uint32_t address, uint32_t bytes, uint64_t fnv, const char* what) {
   uint64_t h = 0xCBF29CE484222325ull;
-  const uint8_t* p = base + address;
+  const uint8_t* p = base + rex_s2_guest(address);
   for (uint32_t i = 0; i < bytes; ++i) {
     h ^= p[i];
     h *= 0x100000001B3ull;

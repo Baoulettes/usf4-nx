@@ -4,6 +4,7 @@
 // still writes PM4), and verify mode's shadow runs of the originals (on a device copy) with their comparisons.
 #pragma once
 
+#include <rex/system/guest_translate_switch2.h>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -103,9 +104,9 @@ constexpr uint32_t kPrimitiveTable = 0x820C65E8;
 // Guest memory (the native code's accessors; a template parameter, so another implementation can stand in).
 inline uint8_t* HostOf(uint8_t* base, uint32_t a) {
 #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
-  return base + a + (a >= 0xE0000000u ? 0x1000u : 0u);  // the generated code's REX_PHYS_HOST_OFFSET
+  return base + rex_s2_guest(a);
 #else
-  return base + a;
+  return base + rex_s2_guest(a);
 #endif
 }
 

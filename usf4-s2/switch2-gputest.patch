@@ -1,0 +1,47 @@
+diff --git a/sdk/src/ui/windowed_app_main_switch.cpp b/sdk/src/ui/windowed_app_main_switch.cpp
+index 4f79067..83030a0 100644
+--- a/sdk/src/ui/windowed_app_main_switch.cpp
++++ b/sdk/src/ui/windowed_app_main_switch.cpp
+@@ -57,7 +57,42 @@ namespace {
+ 
+ }  // namespace
+ 
++#if defined(__SWITCH2__)
++#include <cstdio>
++#include <vulkan/vulkan.h>
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance, const char*);
++
++// Opens the GPU before the runtime touches the display or the applet, and keeps the
++// instance: OunceVK opens its device once per process. Result in sdmc:/s2vk.log.
++static void EarlyGpuOpen() {
++  FILE* log = std::fopen("sdmc:/switch/usf4-nx2/logs/s2vk.log", "w");
++  auto create = reinterpret_cast<PFN_vkCreateInstance>(
++      vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
++  VkApplicationInfo app{};
++  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
++  app.apiVersion = VK_API_VERSION_1_3;
++  VkInstanceCreateInfo info{};
++  info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
++  info.pApplicationInfo = &app;
++  static VkInstance instance = VK_NULL_HANDLE;  // never destroyed
++  VkResult result = create ? create(&info, nullptr, &instance) : VK_ERROR_INITIALIZATION_FAILED;
++  uint32_t count = 0;
++  if (result == VK_SUCCESS) {
++    auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
++        vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices"));
++    result = enumerate(instance, &count, nullptr);
++  }
++  if (log) {
++    std::fprintf(log, "early GPU open: result=%d devices=%u\n", int(result), count);
++    std::fclose(log);
++  }
++}
++#endif
++
+ int main(int argc, char* argv[]) {
++#if defined(__SWITCH2__)
++  EarlyGpuOpen();
++#endif
+   auto remaining = rex::cvar::Init(argc, argv);
+   rex::cvar::ApplyEnvironment();
+   rex::InitLoggingEarly();

@@ -1,0 +1,352 @@
+diff --git a/app/src/cpu/sa2_enhancements.cpp b/app/src/cpu/sa2_enhancements.cpp
+index de1b385..fd6bfe3 100644
+--- a/app/src/cpu/sa2_enhancements.cpp
++++ b/app/src/cpu/sa2_enhancements.cpp
+@@ -1,4 +1,5 @@
+ // Sonic Adventure 2: the switchable enhancements (see sa2_enhancements.h).
++#include <rex/system/guest_translate_switch2.h>
+ #include "sa2_enhancements.h"
+ 
+ #include <chrono>
+@@ -153,7 +154,7 @@ void Resolve() {
+ 
+ bool GuestCodeMatches(const uint8_t* base, uint32_t address, uint32_t bytes, uint64_t fnv, const char* what) {
+   uint64_t h = 0xCBF29CE484222325ull;
+-  const uint8_t* p = base + address;
++  const uint8_t* p = base + rex_s2_guest(address);
+   for (uint32_t i = 0; i < bytes; ++i) {
+     h ^= p[i];
+     h *= 0x100000001B3ull;
+diff --git a/app/src/me/me_native_system.cpp b/app/src/me/me_native_system.cpp
+index 2d17f10..295388f 100644
+--- a/app/src/me/me_native_system.cpp
++++ b/app/src/me/me_native_system.cpp
+@@ -7,6 +7,7 @@
+ //
+ // The app uses it when sa2_renderer_native is true (see sa2_app.h).
+ 
++#include <rex/system/guest_translate_switch2.h>
+ #include "cpu/sa2_enhancements.h"
+ #include "me_native_system.h"
+ #include "sa2_api.h"
+@@ -504,9 +505,9 @@ inline void Bump(std::atomic<uint64_t>& c, uint64_t n) { c.store(c.load(std::mem
+ 
+ inline uint8_t* Guest(uint8_t* base, uint32_t address) {
+ #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
+-  return base + address + (address >= 0xE0000000u ? 0x1000u : 0u);  // the generated code's REX_PHYS_HOST_OFFSET
++  return base + rex_s2_guest(address);
+ #else
+-  return base + address;
++  return base + rex_s2_guest(address);
+ #endif
+ }
+ 
+@@ -647,7 +648,7 @@ int Take(const uint8_t* base, uint32_t device, uint64_t n) {
+   if (g_free.empty()) return -1;  // the ring is far behind, or records were dropped unpaired: skip this draw
+   const int slot = g_free.back();
+   g_free.pop_back();
+-  std::memcpy(g_slots[slot].data(), base + device, kDeviceBytes);
++  std::memcpy(g_slots[slot].data(), base + rex_s2_guest(device), kDeviceBytes);
+   ++g_taken;
+   return slot;
+ }
+@@ -4159,13 +4160,13 @@ static std::array<std::atomic<uint32_t>, 512> g_finished_shared{};
+ 
+ // banjo-nx: host pointer of a guest virtual address in a physical-memory view (the shader microcode, 0xA0000000 and
+ // up). On the Switch and on macOS the views map 1:1 onto `base`; on Windows the SDK shifts the 0xE0000000 view by
+-// 0x1000 (its 64 KB allocation granularity), so `base + address` reads the wrong bytes there. TranslateVirtual
++// 0x1000 (its 64 KB allocation granularity), so `base + rex_s2_guest(address)` reads the wrong bytes there. TranslateVirtual
+ // applies each heap's offset.
+ static const uint8_t* GuestPhysicalView(const uint8_t* base, uint32_t address) {
+ #if defined(_WIN32)
+   return rex::system::kernel_state()->memory()->TranslateVirtual(address);
+ #else
+-  return base + address;
++  return base + rex_s2_guest(address);
+ #endif
+ }
+ 
+@@ -4180,7 +4181,7 @@ bool ShaderObjectsFinished(uint32_t vs, uint32_t ps) {
+ 
+ void NoteShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
+   const sa2::native::ShadersNative* library = g_library.load(std::memory_order_acquire);
+-  auto load32 = [base](uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); };
++  auto load32 = [base](uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(a)); };
+   bool trace_this = false;  // sa2-nx diagnostic: log the path taken for the first objects
+   // sa2_cpu_note_shader_fast: once the 32 traced objects are logged the set cannot change, so the mutex is skipped.
+   // Round 3: SA2 binds fewer than 32 distinct objects, so the set never filled and every call still took the mutex
+@@ -4291,7 +4292,7 @@ void NoteShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
+     return;
+   }
+   std::vector<uint8_t> container(virtual_size + physical_size);
+-  std::memcpy(container.data(), base + header, virtual_size);
++  std::memcpy(container.data(), base + rex_s2_guest(header), virtual_size);
+   std::memcpy(container.data() + virtual_size, GuestPhysicalView(base, microcode), physical_size);
+   const sa2::native::ShaderEntry* entry = library->IdentifyContainer(container);
+   if (!entry && vertex) {
+@@ -4560,15 +4561,15 @@ void NoteDrawCall(const uint8_t* base, uint32_t device, uint32_t type, uint32_t
+   // no ring draw could be paired by address.
+   if (device < 0x40000000 || device >= 0x7F000000) return;
+   const uint32_t vs =
+-      rex::memory::load_and_swap<uint32_t>(base + device + g_device_vs_offset.load(std::memory_order_relaxed));
++      rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + g_device_vs_offset.load(std::memory_order_relaxed));
+   const uint32_t ps =
+-      rex::memory::load_and_swap<uint32_t>(base + device + g_device_ps_offset.load(std::memory_order_relaxed));
++      rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + g_device_ps_offset.load(std::memory_order_relaxed));
+   if (!ShaderObjectsFinished(vs, ps)) {
+     NoteShaderObject(base, vs, true);
+     NoteShaderObject(base, ps, false);
+   }
+   const uint64_t n = g_draw_records.fetch_add(1, std::memory_order_relaxed);
+-  const uint32_t start = rex::memory::load_and_swap<uint32_t>(base + device + 48) & 0x1FFFFFFFu;
++  const uint32_t start = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 48) & 0x1FFFFFFFu;
+   DrawRecord record{type, r5, r6, r7, vs, ps, start};
+   record.device = device;
+   if (REXCVAR_GET(sa2_api_discover_draws) > 0) [[unlikely]] record.snapshot = discover::Take(base, device, n);
+@@ -4600,9 +4601,9 @@ DrawDirect BeginDrawDirect(const uint8_t* base, uint32_t device) {
+       !g_native_active.load(std::memory_order_acquire) || device < 0x40000000 || device >= 0x7F000000)
+     return d;
+   d.device = device;
+-  d.start = rex::memory::load_and_swap<uint32_t>(base + device + 48);  // the last word written so far
+-  d.limit = rex::memory::load_and_swap<uint32_t>(base + device + 52);
+-  d.soft_limit = rex::memory::load_and_swap<uint32_t>(base + device + 56);
++  d.start = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 48);  // the last word written so far
++  d.limit = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 52);
++  d.soft_limit = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 56);
+   d.submissions = direct::g_wptr_writes.load(std::memory_order_relaxed);
+   // sa2_cpu_direct_flush: this call's flush functions may write its record (FlushRunsDirect). g_marking is one flag, so
+   // only one thread may draw this way: a second one turns the native flush off for good.
+@@ -4727,25 +4728,25 @@ bool FlushCheck(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t shadow
+   if (!scratch) scratch = rex::system::kernel_state()->memory()->SystemHeapAlloc(kCopy + kBuffer, 0x1000);
+   if (!scratch || shadow - device >= kCopy) return true;  // nothing to check against
+   const uint32_t copy = scratch, buffer = scratch + kCopy;
+-  std::memcpy(base + copy, base + device, kCopy);
+-  rex::memory::store_and_swap<uint32_t>(base + copy + 48, buffer);
+-  rex::memory::store_and_swap<uint32_t>(base + copy + 52, buffer + kBuffer - 4096);
+-  rex::memory::store_and_swap<uint32_t>(base + copy + 56, buffer + kBuffer - 4096);
++  std::memcpy(base + rex_s2_guest(copy), base + rex_s2_guest(device), kCopy);
++  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(copy) + 48, buffer);
++  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(copy) + 52, buffer + kBuffer - 4096);
++  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(copy) + 56, buffer + kBuffer - 4096);
+   uint8_t before[kMasks];
+-  std::memcpy(before, base + copy, kMasks);
++  std::memcpy(before, base + rex_s2_guest(copy), kMasks);
+   const PPCContext saved = ctx;
+   ctx.r3.u64 = copy;
+   if (kind != FlushKind::kFetch) ctx.r6.u64 = copy + (shadow - device);  // the fetch flush takes its shadow from r3
+   original(ctx, base);
+-  const uint32_t last = rex::memory::load_and_swap<uint32_t>(base + copy + 48);
+-  std::memcpy(before + 48, base + copy + 48, 4);  // the write pointer moves: not compared
++  const uint32_t last = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(copy) + 48);
++  std::memcpy(before + 48, base + rex_s2_guest(copy) + 48, 4);  // the write pointer moves: not compared
+   ctx = saved;
+   const char* diff = nullptr;
+   uint32_t diff_offset = 0, diff_before = 0, diff_after = 0;
+   for (uint32_t i = 0; i < kMasks; i += 4) {
+     uint32_t x, y;
+     std::memcpy(&x, before + i, 4);
+-    std::memcpy(&y, base + copy + i, 4);
++    std::memcpy(&y, base + rex_s2_guest(copy) + i, 4);
+     if (x != y) {
+       diff = "the original changed a dirty mask or a limit";
+       diff_offset = i;
+@@ -4797,8 +4798,8 @@ bool FlushRunsDirect(PPCContext& ctx, uint8_t* base, uint32_t device, uint64_t m
+   const uint32_t per_bit = kind == FlushKind::kConstants ? 16 : kind == FlushKind::kFetch ? 6 : 1;
+   // The original's fast path, followed on paper: every run must fit where it checks (the slow path makes room, may
+   // submit, and the fetch flush then ends with other values), and the placeholder must fit too.
+-  const uint32_t wptr = rex::memory::load_and_swap<uint32_t>(base + device + 48);
+-  const uint32_t limit = rex::memory::load_and_swap<uint32_t>(base + device + 52);
++  const uint32_t wptr = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 48);
++  const uint32_t limit = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(device) + 52);
+   if (!(wptr + 12 < limit)) {
+     Bump(g_flush_slow, 1);
+     return false;
+@@ -4898,7 +4899,7 @@ bool FlushRunsDirect(PPCContext& ctx, uint8_t* base, uint32_t device, uint64_t m
+   rex::memory::store_and_swap<uint32_t>(nop, kFlushHeader);
+   rex::memory::store_and_swap<uint32_t>(nop + 4, kFlushMagic);
+   rex::memory::store_and_swap<uint32_t>(nop + 8, f->spots);
+-  rex::memory::store_and_swap<uint32_t>(base + device + 48, wptr + 12);
++  rex::memory::store_and_swap<uint32_t>(base + rex_s2_guest(device) + 48, wptr + 12);
+   ++f->spots;
+   f->size = end_ops;
+   Bump(g_flush_calls[int(kind)], 1);
+@@ -4950,9 +4951,9 @@ void EndDrawDirect(uint8_t* base, const DrawDirect& d) {
+     Bump(g_skip_submitted, 1);
+     return;
+   }
+-  const uint32_t end = rex::memory::load_and_swap<uint32_t>(base + d.device + 48);  // the last word written
+-  if (rex::memory::load_and_swap<uint32_t>(base + d.device + 52) != d.limit ||
+-      rex::memory::load_and_swap<uint32_t>(base + d.device + 56) != d.soft_limit) {  // another segment
++  const uint32_t end = rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(d.device) + 48);  // the last word written
++  if (rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(d.device) + 52) != d.limit ||
++      rex::memory::load_and_swap<uint32_t>(base + rex_s2_guest(d.device) + 56) != d.soft_limit) {  // another segment
+     Bump(g_skip_segment, 1);
+     return;
+   }
+diff --git a/app/src/me/sa2_api_internal.h b/app/src/me/sa2_api_internal.h
+index 25a4830..c390eb1 100644
+--- a/app/src/me/sa2_api_internal.h
++++ b/app/src/me/sa2_api_internal.h
+@@ -4,6 +4,7 @@
+ // still writes PM4), and verify mode's shadow runs of the originals (on a device copy) with their comparisons.
+ #pragma once
+ 
++#include <rex/system/guest_translate_switch2.h>
+ #include <algorithm>
+ #include <atomic>
+ #include <bit>
+@@ -103,9 +104,9 @@ constexpr uint32_t kPrimitiveTable = 0x820C65E8;
+ // Guest memory (the native code's accessors; a template parameter, so another implementation can stand in).
+ inline uint8_t* HostOf(uint8_t* base, uint32_t a) {
+ #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
+-  return base + a + (a >= 0xE0000000u ? 0x1000u : 0u);  // the generated code's REX_PHYS_HOST_OFFSET
++  return base + rex_s2_guest(a);
+ #else
+-  return base + a;
++  return base + rex_s2_guest(a);
+ #endif
+ }
+ 
+diff --git a/app/src/me/usf4_me_hooks.cpp b/app/src/me/usf4_me_hooks.cpp
+index 1c52c9b..f8df289 100644
+--- a/app/src/me/usf4_me_hooks.cpp
++++ b/app/src/me/usf4_me_hooks.cpp
+@@ -22,6 +22,7 @@
+ // The direct renderer (sa2-nx's sa2_cpu_direct_state / direct_flush / api_* layers) is not ported: every hook here
+ // calls the original and changes no PPC register.
+ 
++#include <rex/system/guest_translate_switch2.h>
+ #include <cstdint>
+ #include <cstring>
+ #include <filesystem>
+@@ -52,7 +53,7 @@ namespace {
+ 
+ inline uint32_t Load32(const uint8_t* base, uint32_t address) {
+   uint32_t v;
+-  std::memcpy(&v, base + address, 4);
++  std::memcpy(&v, base + rex_s2_guest(address), 4);
+   return __builtin_bswap32(v);
+ }
+ 
+@@ -79,7 +80,7 @@ void DumpShaderBlob(const uint8_t* base, uint32_t blob_address, bool vertex) {
+                 blob_address, header, ucode);
+     return;
+   }
+-  const uint8_t* blob = base + blob_address;
++  const uint8_t* blob = base + rex_s2_guest(blob_address);
+   const size_t size = size_t(header) + ucode;
+   const uint64_t hash = XXH3_64bits(blob, size);
+   {
+diff --git a/app/src/usf4_gpu_wait.cpp b/app/src/usf4_gpu_wait.cpp
+index b3e77d0..15c5651 100644
+--- a/app/src/usf4_gpu_wait.cpp
++++ b/app/src/usf4_gpu_wait.cpp
+@@ -21,6 +21,7 @@
+ // WHY IT IS EXACT: the game reads the same memory and takes the same decisions; it only reaches them later, by at most
+ //   one wake-up latency (or max_us when the wake-up comes from something the ring does not report).
+ // RISK: a wait whose condition changes without ring progress or an interrupt gains up to max_us per iteration.
++#include <rex/system/guest_translate_switch2.h>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+@@ -52,14 +53,7 @@ constexpr uint64_t kIterationHash = 0x142E8261D1F076A1ull;
+ constexpr uint32_t kDeviceReadPointerWord = 11024;  // address of the word the GPU writes the read pointer back to
+ constexpr uint32_t kDeviceState = 11069;            // bit 0x02: GPU declared hung
+ 
+-inline uint32_t PhysOff(uint32_t a) {
+-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
+-  return a >= 0xE0000000u ? 0x1000u : 0u;
+-#else
+-  (void)a;
+-  return 0u;
+-#endif
+-}
++inline int64_t PhysOff(uint32_t a) { return (int64_t)rex_s2_guest(a) - (int64_t)a; }
+ inline uint32_t Ld32(const uint8_t* base, uint32_t a) {
+   uint32_t v;
+   std::memcpy(&v, base + a + PhysOff(a), 4);
+diff --git a/app/src/usf4_native_copy.cpp b/app/src/usf4_native_copy.cpp
+index 85bc129..1483900 100644
+--- a/app/src/usf4_native_copy.cpp
++++ b/app/src/usf4_native_copy.cpp
+@@ -12,7 +12,7 @@
+ //
+ // WHAT THIS DOES
+ //   Copies with the host's memcpy, byte for byte the same result: a memory copy moves bytes, and the guest's bytes are
+-//   stored as they are (big-endian) at base + address. Only when the two ranges do not overlap (what memcpy promises;
++//   stored as they are (big-endian) at base + rex_s2_guest(address). Only when the two ranges do not overlap (what memcpy promises;
+ //   an overlapping call runs the original, so whatever order the original copies in is kept) and neither wraps past
+ //   4 GB. The return value is the destination, like the original. The cache hints have no visible effect.
+ //   A watched page (write or read fault) is handled as for the recompiled code: the host memcpy only uses
+@@ -22,6 +22,7 @@
+ //   Each function's code is compared with the code this was written from (FNV-1a of its bytes) at its first call.
+ //   usf4_cpu_native_memcpy_audit (test): runs the original and then compares destination and source; a difference
+ //   (the routine is not a plain copy for some input) is counted and logged.
++#include <rex/system/guest_translate_switch2.h>
+ #include <atomic>
+ #include <cstdint>
+ #include <cstring>
+@@ -83,7 +84,7 @@ void Audit(Routine& r, uint8_t* base, uint32_t dst, uint32_t src, uint32_t n) {
+     return;
+   }
+   const uint64_t audited = r.audited.fetch_add(1, std::memory_order_relaxed) + 1;
+-  if (std::memcmp(base + dst, base + src, n) != 0) {
++  if (std::memcmp(base + rex_s2_guest(dst), base + rex_s2_guest(src), n) != 0) {
+     const uint64_t d = r.differences.fetch_add(1, std::memory_order_relaxed) + 1;
+     if (d <= 32) {
+       REXLOG_WARN("[enh] {} audit: destination {:08X} differs from source {:08X} after copying {} bytes", r.name,
+@@ -103,7 +104,7 @@ inline bool Native(Routine& r, PPCContext& ctx, uint8_t* base) {
+   if (state != 1) return false;
+   const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, n = ctx.r5.u32;
+   if (Overlap(dst, src, n) || Wraps(dst, src, n)) return false;
+-  if (n) std::memcpy(base + dst, base + src, n);
++  if (n) std::memcpy(base + rex_s2_guest(dst), base + rex_s2_guest(src), n);
+   ctx.r3.u64 = dst;
+   g_native_memcpy.UseSampled();
+   return true;
+diff --git a/sdk/include/rex/system/guest_translate_switch2.h b/sdk/include/rex/system/guest_translate_switch2.h
+index 6f83937..cdada2f 100644
+--- a/sdk/include/rex/system/guest_translate_switch2.h
++++ b/sdk/include/rex/system/guest_translate_switch2.h
+@@ -3,6 +3,9 @@
+ #include <stdint.h>
+ 
+ static inline uint32_t rex_s2_guest(uint32_t a) {
++#if !defined(__SWITCH2__) && defined(__SWITCH__)
++  return a;  // Switch 1 keeps its aliased views
++#endif
+   if (__builtin_expect(a < 0x7F000000u, 1)) return a;
+   if (a < 0x7FC00000u) return 0xA0000000u + (a - 0x7F000000u);  // GPU writeback: physical
+   if (a < 0x90000000u) return a;                                // MMIO, image
+diff --git a/sdk/resources/templates/codegen/pch_h.inja b/sdk/resources/templates/codegen/pch_h.inja
+index 3e1f804..7753e47 100644
+--- a/sdk/resources/templates/codegen/pch_h.inja
++++ b/sdk/resources/templates/codegen/pch_h.inja
+@@ -172,7 +172,11 @@ extern PPCFuncMapping PPCFuncMappings[];
+ #define REX_STORE_D_U32(r, d, y) REX_STORE_U32((u32)(r) + (d), y)
+ #define REX_STORE_D_U64(r, d, y) REX_STORE_U64((u32)(r) + (d), y)
+ #else
++#if defined(__SWITCH2__)
++#define REX_ADDR_D(r, d) (base + rex_s2_guest((u32)(r) + (u32)(int32_t)(d)))
++#else
+ #define REX_ADDR_D(r, d) (base + (uint64_t)(u32)(r) + (int64_t)(d))
++#endif
+ #define REX_LOAD_D_U8(r, d) (*(volatile u8*)REX_ADDR_D(r, d))
+ #define REX_LOAD_D_U16(r, d) __builtin_bswap16(*(volatile u16*)REX_ADDR_D(r, d))
+ #define REX_LOAD_D_U32(r, d) __builtin_bswap32(*(volatile u32*)REX_ADDR_D(r, d))
+diff --git a/tools/switch/build_switch2.sh b/tools/switch/build_switch2.sh
+index 9978a3c..8c2eb07 100644
+--- a/tools/switch/build_switch2.sh
++++ b/tools/switch/build_switch2.sh
+@@ -9,7 +9,11 @@ cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+   -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2
+ cmake --build out/host --target rexglue
++# codegen does not notice template changes: drop output made from an older one
++pch=app/generated/default/usf4_pch.h
++if [ -f "$pch" ] && ! grep -q 'rex_s2_guest((u32)(r)' "$pch"; then rm -rf app/generated/default; fi
+ bash tools/codegen.sh
++grep -q 'rex_s2_guest((u32)(r)' "$pch" || { echo "error: $pch lacks the Switch 2 translation"; exit 1; }
+ cmake -S app -B out/s2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+   -DCMAKE_TOOLCHAIN_FILE="$PWD/tools/switch/cmake/switch2-devkitA64.cmake" \
+   -DSA2_GLSLANG_VALIDATOR="$(command -v glslangValidator)" \

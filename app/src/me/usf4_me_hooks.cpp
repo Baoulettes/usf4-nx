@@ -22,6 +22,7 @@
 // The direct renderer (sa2-nx's sa2_cpu_direct_state / direct_flush / api_* layers) is not ported: every hook here
 // calls the original and changes no PPC register.
 
+#include <rex/system/guest_translate_switch2.h>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -52,7 +53,7 @@ namespace {
 
 inline uint32_t Load32(const uint8_t* base, uint32_t address) {
   uint32_t v;
-  std::memcpy(&v, base + address, 4);
+  std::memcpy(&v, base + rex_s2_guest(address), 4);
   return __builtin_bswap32(v);
 }
 
@@ -79,7 +80,7 @@ void DumpShaderBlob(const uint8_t* base, uint32_t blob_address, bool vertex) {
                 blob_address, header, ucode);
     return;
   }
-  const uint8_t* blob = base + blob_address;
+  const uint8_t* blob = base + rex_s2_guest(blob_address);
   const size_t size = size_t(header) + ucode;
   const uint64_t hash = XXH3_64bits(blob, size);
   {

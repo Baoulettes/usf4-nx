@@ -12,7 +12,7 @@
 //
 // WHAT THIS DOES
 //   Copies with the host's memcpy, byte for byte the same result: a memory copy moves bytes, and the guest's bytes are
-//   stored as they are (big-endian) at base + address. Only when the two ranges do not overlap (what memcpy promises;
+//   stored as they are (big-endian) at base + rex_s2_guest(address). Only when the two ranges do not overlap (what memcpy promises;
 //   an overlapping call runs the original, so whatever order the original copies in is kept) and neither wraps past
 //   4 GB. The return value is the destination, like the original. The cache hints have no visible effect.
 //   A watched page (write or read fault) is handled as for the recompiled code: the host memcpy only uses
@@ -22,6 +22,7 @@
 //   Each function's code is compared with the code this was written from (FNV-1a of its bytes) at its first call.
 //   usf4_cpu_native_memcpy_audit (test): runs the original and then compares destination and source; a difference
 //   (the routine is not a plain copy for some input) is counted and logged.
+#include <rex/system/guest_translate_switch2.h>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -83,7 +84,7 @@ void Audit(Routine& r, uint8_t* base, uint32_t dst, uint32_t src, uint32_t n) {
     return;
   }
   const uint64_t audited = r.audited.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (std::memcmp(base + dst, base + src, n) != 0) {
+  if (std::memcmp(base + rex_s2_guest(dst), base + rex_s2_guest(src), n) != 0) {
     const uint64_t d = r.differences.fetch_add(1, std::memory_order_relaxed) + 1;
     if (d <= 32) {
       REXLOG_WARN("[enh] {} audit: destination {:08X} differs from source {:08X} after copying {} bytes", r.name,
@@ -103,7 +104,7 @@ inline bool Native(Routine& r, PPCContext& ctx, uint8_t* base) {
   if (state != 1) return false;
   const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, n = ctx.r5.u32;
   if (Overlap(dst, src, n) || Wraps(dst, src, n)) return false;
-  if (n) std::memcpy(base + dst, base + src, n);
+  if (n) std::memcpy(base + rex_s2_guest(dst), base + rex_s2_guest(src), n);
   ctx.r3.u64 = dst;
   g_native_memcpy.UseSampled();
   return true;
