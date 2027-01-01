@@ -83,6 +83,10 @@ bool End();
 extern "C" uint32_t g_banjo_last_reject_cause;  // sa2_native_draws.cpp (C linkage)
 
 // banjo-nx: defined here (masseffect-nx defined it in me_audio_hooks.cpp, which hooks Mass Effect's audio).
+REXCVAR_DEFINE_BOOL(usf4_runtime_shaders, true, "USF4",
+                    "Compile shaders on the console while the game runs (false: only use the package)");
+REXCVAR_DEFINE_BOOL(usf4_prefer_register_shaders, true, "USF4",
+                    "Among identical vertex programs, prefer the register-linked one");
 REXCVAR_DEFINE_INT32(sa2_diag_ring_swap_delay_us, 0, "SA2",
                      "Test only: the ring thread spins this long at each swap (a slower GPU frame on a fast PC: the 60 -> "
                      "30 fall of fixed vsync, and sa2_vsync_relaxed, can be measured without the console)")
@@ -1213,7 +1217,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     // USF4 : d'abord intégrer ce qui a été compilé à la session précédente.
     usf4::shaders::MergePending(lib_path, [](const std::string& line) { REXLOG_INFO("[shaders] {}", line); });
     g_runtime_package = lib_path;
-    const bool has_library = shaders_.Load(lib_path, false);
+    const bool has_library = shaders_.Load(lib_path, !REXCVAR_GET(usf4_runtime_shaders) && REXCVAR_GET(sa2_shaders_index));
     if (has_library) {
       BuildLibraryCodeIndex(shaders_);
       REXLOG_INFO("[native] shader library {}", lib_path.string());
@@ -2879,7 +2883,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     }
     // USF4 : programme fabriqué par Direct3D. Un shader seulement « proche » (autre ordre des lectures, autres
     // composantes) ne suffit pas : le dessin le rejette. On emballe le programme chargé lui-même.
-    if (!microcode_.empty() &&
+    if (REXCVAR_GET(usf4_runtime_shaders) && !microcode_.empty() &&
         (!entry || (type == 0 && !sa2::native::ShadersNative::IsExact(*entry, microcode_)))) {
       const auto* exact = shaders_.Identify(type == 0, microcode_);
       if (!exact || (type == 0 && !sa2::native::ShadersNative::IsExact(*exact, microcode_))) {
@@ -4723,7 +4727,7 @@ void StartPackageWriter() {
 
 void AddRuntimeShader(const uint8_t* data, size_t size) {
   sa2::native::ShadersNative* library = g_runtime_library;
-  if (!library || size < 28) return;
+  if (!library || size < 28 || !REXCVAR_GET(usf4_runtime_shaders)) return;
   static std::unordered_set<uint64_t> refused;
   std::lock_guard<std::mutex> lock(g_runtime_mutex);
   RuntimeCompile job;

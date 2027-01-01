@@ -18,8 +18,32 @@ struct RectangleShader {
 // v3 = (v1 - v0) + v2. Each host vertex receives all three guest input records.
 // No geometry-shader support or per-game shader replacement is required.
 // Reject unfamiliar interfaces / side effects instead of silently approximating.
-inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
+// USF4 : glslang mêle types et variables globales, DXC déclare tous les types d'abord. La réécriture ci-dessous
+// ajoute des types juste avant la première variable et change le type des entrées : il faut l'ordre de DXC, sinon
+// le module est invalide et le pipeline ne se crée pas.
+inline std::vector<uint32_t> TypesBeforeVariables(const std::vector<uint32_t>& s) {
+  std::vector<uint32_t> out, variables, functions;
+  if (s.size() < 5) return s;
+  out.assign(s.begin(), s.begin() + 5);
+  for (size_t i = 5; i < s.size();) {
+    const uint32_t n = s[i] >> 16, op = s[i] & 65535;
+    if (!n || i + n > s.size()) return s;
+    if (op == 54) {  // première fonction : le reste est recopié tel quel
+      functions.assign(s.begin() + i, s.end());
+      break;
+    }
+    auto& to = op == 59 ? variables : out;
+    to.insert(to.end(), s.begin() + i, s.begin() + i + n);
+    i += n;
+  }
+  out.insert(out.end(), variables.begin(), variables.end());
+  out.insert(out.end(), functions.begin(), functions.end());
+  return out;
+}
+
+inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& source) {
   RectangleShader result;
+  const std::vector<uint32_t> s = TypesBeforeVariables(source);
   if (s.size() < 5 || s[0] != 0x07230203 || s[1] < 0x00010400) return result;
   struct Var { uint32_t ptr, id, storage, type; };
   std::vector<Var> vars;

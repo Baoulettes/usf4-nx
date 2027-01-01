@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <unordered_set>
 #include <chrono>
+#include <rex/cvar.h>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -50,6 +51,8 @@ SA2_ENHANCEMENT(g_vs_fetch_reorder, sa2_gpu_vs_fetch_reorder, sa2::enh::kNonCpu,
 SA2_ENHANCEMENT(g_constants_exact_extent, usf4_cpu_constants_exact_extent, sa2::enh::kCpu, true,
                 "Shaders without relative constant operands upload their float constants up to the last declared "
                 "register instead of all 256 when they have an array or matrix");
+
+REXCVAR_DECLARE(bool, usf4_prefer_register_shaders);
 
 namespace sa2::native {
 namespace {
@@ -653,7 +656,8 @@ const ShaderEntry* ShadersNative::Identify(bool vertices,
         continue;
       }
       // USF4 : à programme égal, préférer la version reliée par registre (ajoutée pour Direct3D).
-      if (!chosen || (vertices && e.binding_per_register && !chosen->binding_per_register)) {
+      if (!chosen || (REXCVAR_GET(usf4_prefer_register_shaders) && vertices && e.binding_per_register &&
+                      !chosen->binding_per_register)) {
         chosen = &e;
       }
       ++matches;
