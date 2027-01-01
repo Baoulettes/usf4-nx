@@ -14,6 +14,7 @@
 #include "sa2_capture.h"
 #include "usf4_frame_probe.h"
 
+REXCVAR_DEFINE_BOOL(usf4_show_fps, true, "USF4", "Show the game's frames per second in the top-left corner");
 REXCVAR_DEFINE_BOOL(usf4_fps_log, true, "USF4", "Log the game's presented frames per second every 5 s");
 REXCVAR_DEFINE_INT32(usf4_hitch_log_ms, 25, "USF4",
                      "Frames longer than this (ms) get a \"[hitch]\" line: where the main thread's time went (GPU ring "

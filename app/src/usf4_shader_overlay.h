@@ -1,12 +1,45 @@
 // Message « Compilation des shaders » (ImGui), présent seulement pendant qu'on compile.
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 
 #include <rex/ui/imgui_dialog.h>
 #include <imgui.h>
 
 #include "me/me_native_system.h"
+
+extern std::atomic<uint64_t> g_usf4_game_frames;  // usf4_frame_counter.cpp
+
+// Images par seconde du jeu (pas de l'interface), en haut à gauche.
+class Usf4FpsOverlay final : public rex::ui::ImGuiDialog {
+ public:
+  explicit Usf4FpsOverlay(rex::ui::ImGuiDrawer* drawer) : rex::ui::ImGuiDialog(drawer) {}
+
+ protected:
+  void OnDraw(ImGuiIO&) override {
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - since_).count();
+    if (seconds >= 0.5) {
+      const uint64_t frames = g_usf4_game_frames.load(std::memory_order_relaxed);
+      fps_ = double(frames - frames_) / seconds;
+      frames_ = frames;
+      since_ = now;
+    }
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+    ImGui::Begin("##usf4_fps", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::Text("%.0f FPS", fps_);
+    ImGui::End();
+  }
+
+ private:
+  std::chrono::steady_clock::time_point since_ = std::chrono::steady_clock::now();
+  uint64_t frames_ = 0;
+  double fps_ = 0;
+};
 
 class Usf4ShaderOverlay final : public rex::ui::ImGuiDialog {
  public:

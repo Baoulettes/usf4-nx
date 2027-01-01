@@ -10,6 +10,7 @@
 #include <rex/system/guest_translate_switch2.h>
 #include "cpu/sa2_enhancements.h"
 #include "me_native_system.h"
+#include "native/usf4_shader_build.h"
 #include "native/usf4_shader_compile.h"
 #include <shared_mutex>
 #ifndef _WIN32
@@ -853,6 +854,10 @@ std::unordered_map<uint64_t, const sa2::native::ShaderEntry*> g_library_by_code;
 std::shared_mutex g_library_by_code_mutex;  // USF4 : l'index grandit en cours de partie
 sa2::native::ShadersNative* g_runtime_library = nullptr;
 std::function<void()> g_compile_notify;
+std::mutex g_runtime_mutex;  // compilations et écriture du paquet
+bool g_runtime_dirty = false;
+std::chrono::steady_clock::time_point g_runtime_last;
+std::filesystem::path g_runtime_package;  // le paquet que les compilations en direct complètent
 std::atomic<uint32_t> g_compile_active{0}, g_compile_done{0};
 
 bool OriginalMicrocode(const sa2::native::ShaderEntry& entry, uint32_t& virtual_size,
@@ -878,6 +883,41 @@ bool OriginalMicrocode(const sa2::native::ShaderEntry& entry, uint32_t& virtual_
 // Their original containers are in the library, but the exact ring microcode is not. Materialize a
 // stable container from the closest register-linked template so the normal offline translator can add
 // the variant on the next run. Package shaders (with a constant table) are deliberately not candidates.
+// Adresses des instructions de lecture de sommet d'un microcode (déroulé des blocs EXEC).
+std::vector<uint32_t> FetchAddresses(const std::vector<uint32_t>& w) {
+  std::vector<uint32_t> result;
+  size_t end = w.size() / 3;
+  for (size_t pair = 0; pair < end; ++pair) {
+    const uint64_t cf[2] = {uint64_t(w[pair * 3]) | uint64_t(w[pair * 3 + 1] & 0xFFFF) << 32,
+                            uint64_t(w[pair * 3 + 1] >> 16) | uint64_t(w[pair * 3 + 2]) << 16};
+    for (const uint64_t c : cf) {
+      const unsigned op = (c >> 44) & 15;
+      if (!((op >= 1 && op <= 6) || op == 13 || op == 14)) continue;
+      const size_t first = c & 4095, count = (c >> 12) & 7;
+      const unsigned sequence = (c >> 16) & 4095;
+      if (first) end = std::min(end, first);
+      for (size_t i = 0; i < count; ++i)
+        if (((sequence >> (i * 2)) & 1) && (first + i) * 3 + 2 < w.size()) result.push_back(uint32_t(first + i));
+    }
+  }
+  std::sort(result.begin(), result.end());
+  result.erase(std::unique(result.begin(), result.end()), result.end());
+  return result;
+}
+
+std::vector<uint32_t> DeclaredAddresses(const std::vector<uint8_t>& o) {
+  std::vector<uint32_t> result;
+  if (o.size() < 28) return result;
+  const auto word = [&o](size_t at) { return rex::memory::load_and_swap<uint32_t>(o.data() + at); };
+  const size_t header = word(24);
+  if (header + 36 > o.size()) return result;
+  const size_t previous = word(header + 24), count = word(header + 28), at = header + 36 + previous * 4;
+  if (count > 64 || previous > 1024 || at + count * 4 > o.size()) return result;
+  for (size_t i = 0; i < count; ++i) result.push_back(word(at + i * 4) & 4095);
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
 void DumpMissingImmediate(const sa2::native::ShadersNative& library, bool vertex,
                           const std::vector<uint32_t>& microcode) {
   const char* folder = ShaderDumpFolder("SA2_SHADER_MISSING", "missing");
@@ -892,16 +932,25 @@ void DumpMissingImmediate(const sa2::native::ShadersNative& library, bool vertex
   const sa2::native::ShaderEntry* best = nullptr;
   uint64_t best_score = UINT64_MAX;
   uint32_t best_vsize = 0, best_offset = 0, best_bytes = 0, best_different = 0;
+  const std::vector<uint32_t> fetches = vertex ? FetchAddresses(microcode) : std::vector<uint32_t>{};
+  bool best_fetches = false;
   for (uint32_t n = 0;; ++n) {
     const auto* candidate = library.PerNumber(n);
     if (!candidate) break;
-    if (candidate->vertices != vertex || !candidate->binding_per_register) continue;
+    if (candidate->vertices != vertex || !candidate->shader) continue;
     uint32_t vsize = 0, offset = 0, bytes = 0;
     std::vector<uint32_t> original;
     if (!OriginalMicrocode(*candidate, vsize, offset, bytes, &original) ||
         original.size() != microcode.size()) {
       continue;
     }
+    // Un modèle convient si ses déclarations et ses instructions de lecture sont celles du programme chargé ;
+    // sinon on garde l'ancien choix (shaders propres à Direct3D seulement).
+    bool same_fetches = vertex && !fetches.empty() && DeclaredAddresses(candidate->shader->original) == fetches;
+    for (const uint32_t f : fetches)
+      same_fetches = same_fetches && std::equal(microcode.begin() + f * 3, microcode.begin() + f * 3 + 3,
+                                                original.begin() + f * 3);
+    if (!same_fetches && (best_fetches || !candidate->binding_per_register)) continue;
     uint32_t different = 0;
     uint64_t bits = 0;
     for (size_t i = 0; i < original.size(); ++i) {
@@ -910,7 +959,8 @@ void DumpMissingImmediate(const sa2::native::ShadersNative& library, bool vertex
       bits += std::popcount(delta);
     }
     const uint64_t score = uint64_t(different) * 1000 + bits;
-    if (score < best_score) {
+    if ((same_fetches && !best_fetches) || score < best_score) {
+      best_fetches = same_fetches;
       best = candidate;
       best_score = score;
       best_vsize = vsize;
@@ -929,7 +979,6 @@ void DumpMissingImmediate(const sa2::native::ShadersNative& library, bool vertex
     rex::memory::store_and_swap<uint32_t>(container.data() + best_vsize + best_offset + i * 4,
                                           microcode[i]);
   }
-  me::native::AddRuntimeShader(container.data(), container.size());
   if (!folder || !*folder) return;
   std::error_code ec;
   std::filesystem::create_directories(folder, ec);
@@ -1161,7 +1210,10 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     const char* lib = std::getenv("SA2_SHADER_LIBRARY");
     const auto lib_path = lib && *lib ? std::filesystem::path(lib)
                                       : rex::filesystem::GetExecutableFolder() / "sa2_shaders.mesp";  // sa2-nx
-    const bool has_library = shaders_.Load(lib_path, REXCVAR_GET(sa2_shaders_index));
+    // USF4 : d'abord intégrer ce qui a été compilé à la session précédente.
+    usf4::shaders::MergePending(lib_path, [](const std::string& line) { REXLOG_INFO("[shaders] {}", line); });
+    g_runtime_package = lib_path;
+    const bool has_library = shaders_.Load(lib_path, false);
     if (has_library) {
       BuildLibraryCodeIndex(shaders_);
       REXLOG_INFO("[native] shader library {}", lib_path.string());
@@ -2825,6 +2877,21 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         if (matched && AcceptPixelShaderIdentity(matched, "identify-library")) entry = matched;
       }
     }
+    // USF4 : programme fabriqué par Direct3D. Un shader seulement « proche » (autre ordre des lectures, autres
+    // composantes) ne suffit pas : le dessin le rejette. On emballe le programme chargé lui-même.
+    if (!microcode_.empty() &&
+        (!entry || (type == 0 && !sa2::native::ShadersNative::IsExact(*entry, microcode_)))) {
+      const auto* exact = shaders_.Identify(type == 0, microcode_);
+      if (!exact || (type == 0 && !sa2::native::ShadersNative::IsExact(*exact, microcode_))) {
+        const auto wrapped = usf4::shaders::WrapRawShader(microcode_, type == 0);
+        me::native::AddRuntimeShader(wrapped.data(), wrapped.size());
+        exact = shaders_.Identify(type == 0, microcode_);
+      }
+      if (exact && (type != 0 || sa2::native::ShadersNative::IsExact(*exact, microcode_))) {
+        entry = exact;
+        if (type == 0) vs_reorder_entry_ = nullptr;
+      }
+    }
     (type == 0 ? vs_ : ps_) = entry;
     (type == 0 ? current_vs_hash_ : current_ps_hash_) = memo_hash;
     if (entry && REXCVAR_GET(sa2_native_identity_memo)) {
@@ -2843,7 +2910,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       ++(im_load_address_ ? (type == 0 ? miss_vs_addr_ : miss_ps_addr_) : miss_immediate_);
       DumpRawMicrocode(type == 0, im_load_address_, microcode_);
       if (!im_load_address_ && shaders_.loaded()) {
-        DumpMissingImmediate(shaders_, type == 0, microcode_);
+        DumpMissingImmediate(shaders_, type == 0, microcode_);  // diagnostic seulement
       }
     }
     if (!entry && logged_misses_ < 12) {  // diagnostic: what the ring loads that the library lacks
@@ -2867,8 +2934,8 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   // changing only its instruction bytes makes offline translation auditable.
   void DumpLoadedVertexVariant(const sa2::native::ShaderEntry& candidate) {
     static const char* const folder = ShaderDumpFolder("SA2_VERTEX_VARIANTS", "variants");
-    if (!folder || !*folder || !candidate.vertices || !candidate.shader || vs_microcode_.empty() ||
-        vs_microcode_.size() != candidate.microcode.size() || dumped_vertex_variants_.size() >= 64) return;
+    if (!candidate.vertices || !candidate.shader || vs_microcode_.empty() ||
+        vs_microcode_.size() != candidate.microcode.size()) return;
     const auto& original = candidate.shader->original;
     if (original.size() < 28 || original.size() > 8u * 1024 * 1024) return;
     const uint32_t flags = rex::memory::load_and_swap<uint32_t>(original.data());
@@ -2889,6 +2956,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     for (size_t i = 0; i < vs_microcode_.size(); ++i)
       rex::memory::store_and_swap<uint32_t>(container.data() + virtual_bytes + code_offset + i * 4,
                                           vs_microcode_[i]);
+    if (!folder || !*folder) return;
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     if (ec) { REXLOG_WARN("[native] vertex variant discovery directory failed: {}", ec.message()); return; }
@@ -2913,7 +2981,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   // microcode, once per microcode. shaders/tools/build_shader_spirv.sh adds it to the library.
   void DumpRewrittenVertexShader(const sa2::native::ShaderEntry& object_entry) {
     static const char* const folder = ShaderDumpFolder("SA2_SHADER_MISSING", "missing");
-    if (!folder || !*folder || !object_entry.shader || vs_microcode_.empty()) return;
+    if (!object_entry.shader || vs_microcode_.empty()) return;
     const uint64_t code = XXH3_64bits(vs_microcode_.data(), vs_microcode_.size() * sizeof(uint32_t));
     if (!dumped_rewritten_.insert(code).second) return;
     const auto& o = object_entry.shader->original;
@@ -2930,6 +2998,11 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     for (size_t i = 0; i < vs_microcode_.size(); ++i) {
       rex::memory::store_and_swap<uint32_t>(container.data() + vsize + i * 4, vs_microcode_[i]);
     }
+    {  // USF4 : relié par registre, comme dans un paquet fait sur PC
+      const auto wrapped = usf4::shaders::WrapRawShader(vs_microcode_, true);
+      me::native::AddRuntimeShader(wrapped.data(), wrapped.size());
+    }
+    if (!folder || !*folder) return;
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     const auto path = std::filesystem::path(folder) /
@@ -3061,7 +3134,12 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       if (vs_ && vs_->binding_per_register) {
         vs = vs_;
       } else {
+        const uint32_t before = shaders_.Generation();
         DumpRewrittenVertexShader(*vs);
+        if (shaders_.Generation() != before) {  // compilé à l'instant : ce dessin peut déjà l'utiliser
+          const auto* made = shaders_.Identify(true, vs_microcode_);
+          if (made && made->binding_per_register) vs = made;
+        }
       }
     }
     // Audit the object even when the old register-linked override would hide a
@@ -4564,6 +4642,7 @@ void ShaderCompileStatus(uint32_t& active, uint32_t& done) {
 }
 
 namespace {
+void StartPackageWriter();
 struct RuntimeCompile {
   std::vector<uint8_t> container;
   std::vector<uint32_t> spirv;
@@ -4574,6 +4653,23 @@ void* RunRuntimeCompile(void* argument) {
   auto& job = *static_cast<RuntimeCompile*>(argument);
   job.ok = usf4::shaders::Compile(job.container, job.spirv, job.error);
   return nullptr;
+}
+bool CompileOnBigStack(RuntimeCompile& job) {
+#ifdef _WIN32
+  RunRuntimeCompile(&job);
+#else
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 2u << 20);
+  pthread_t thread;
+  if (pthread_create(&thread, &attr, RunRuntimeCompile, &job) == 0) {
+    pthread_join(thread, nullptr);
+  } else {
+    job.error = "impossible de créer le fil de compilation";
+  }
+  pthread_attr_destroy(&attr);
+#endif
+  return job.ok;
 }
 }  // namespace
 
@@ -4590,14 +4686,46 @@ void RuntimeLog(const std::string& line) {
     started = true;
   }
 }
+// Écrit le paquet quand les compilations se calment (5 s), pas après chacune : il pèse plusieurs Mo.
+void* WritePackageWhenIdle(void*) {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::lock_guard<std::mutex> lock(g_runtime_mutex);
+    if (!g_runtime_dirty || std::chrono::steady_clock::now() - g_runtime_last < std::chrono::seconds(5)) continue;
+    g_runtime_dirty = false;  // en cas d'échec, .new reste et sera fusionné au prochain lancement
+    std::string error;
+    auto all = g_runtime_library->All();
+    const size_t count = all.size();
+    if (usf4::shaders::SavePackage(g_runtime_package, std::move(all), error))
+      RuntimeLog("paquet écrit : " + std::to_string(count) + " shaders");
+    else
+      RuntimeLog("écriture du paquet impossible : " + error);
+  }
+  return nullptr;
+}
+
+void StartPackageWriter() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+#ifdef _WIN32
+    std::thread(WritePackageWhenIdle, nullptr).detach();
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1u << 20);
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, WritePackageWhenIdle, nullptr) == 0) pthread_detach(thread);
+    pthread_attr_destroy(&attr);
+#endif
+  });
+}
 }  // namespace
 
 void AddRuntimeShader(const uint8_t* data, size_t size) {
   sa2::native::ShadersNative* library = g_runtime_library;
   if (!library || size < 28) return;
-  static std::mutex mutex;
   static std::unordered_set<uint64_t> refused;
-  std::lock_guard<std::mutex> lock(mutex);
+  std::lock_guard<std::mutex> lock(g_runtime_mutex);
   RuntimeCompile job;
   job.container.assign(data, data + size);
   const uint64_t hash = XXH3_64bits(data, size);
@@ -4610,20 +4738,25 @@ void AddRuntimeShader(const uint8_t* data, size_t size) {
   static std::once_flag initialized;
   std::call_once(initialized, usf4::shaders::CompilerInit);
   // Les fils du jeu ont de petites piles : la compilation a le sien.
-#ifdef _WIN32
-  RunRuntimeCompile(&job);
-#else
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, 2u << 20);
-  pthread_t thread;
-  if (pthread_create(&thread, &attr, RunRuntimeCompile, &job) == 0) {
-    pthread_join(thread, nullptr);
-  } else {
-    job.error = "impossible de créer le fil de compilation";
+  CompileOnBigStack(job);
+
+  if (!job.ok && job.error.find("without a declared element") != std::string::npos) {
+    // USF4 : en-tête d'un autre programme. Reprendre celui d'un shader qui lit les mêmes sommets.
+    const std::vector<sa2::native::Shader> known = library->All();
+    std::vector<const std::vector<uint8_t>*> models;
+    for (const auto& s : known) models.push_back(&s.original);
+    std::vector<uint8_t> repaired;
+    if (usf4::shaders::RepairVertexHeader(job.container, models, repaired)) {
+      RuntimeLog("repare  " + name);
+      job.container = std::move(repaired);
+      if (library->IdentifyContainer(job.container)) {  // déjà fait
+        refused.insert(hash);
+        --g_compile_active;
+        return;
+      }
+      CompileOnBigStack(job);
+    }
   }
-  pthread_attr_destroy(&attr);
-#endif
 
   const sa2::native::ShaderEntry* entry =
       job.ok ? library->Add(std::move(job.container), std::move(job.spirv)) : nullptr;
@@ -4640,15 +4773,29 @@ void AddRuntimeShader(const uint8_t* data, size_t size) {
         g_library_by_code.emplace(code, entry);
       }
     }
-    if (entry->vertices && vsize <= o.size()) {
+    if (entry->vertices && vsize <= o.size() && rex::memory::load_and_swap<uint32_t>(o.data() + 16)) {
       std::lock_guard<std::mutex> address_lock(g_by_address_mutex);
       if (g_vs_by_virtual_built) g_vs_by_virtual.emplace(XXH3_64bits(o.data(), vsize), entry);
     }
     ++g_compile_done;
+    usf4::shaders::AppendPending(g_runtime_package, entry->shader->original, entry->shader->spirv);
+    g_runtime_dirty = true;
+    g_runtime_last = std::chrono::steady_clock::now();
+    StartPackageWriter();
     RuntimeLog("ok      " + name + " (total " + std::to_string(g_compile_done.load()) + ")");
   } else {
     RuntimeLog("REFUSE  " + name + " : " + (job.ok ? std::string("conteneur illisible") : job.error.substr(0, 400)));
     refused.insert(hash);
+    {  // USF4 : garder le shader refusé pour pouvoir l'analyser
+      const auto folder = rex::filesystem::GetExecutableFolder() / "refused";
+      std::error_code ec;
+      std::filesystem::create_directories(folder, ec);
+      const auto file = (folder / fmt::format("{}_{:016x}.bin", (data[3] & 1) ? "vs" : "ps", hash)).string();
+      if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
+        std::fwrite(data, 1, size, f);  // `data` : job.container a pu être déplacé
+        std::fclose(f);
+      }
+    }
     REXLOG_WARN("[shaders] {:016x} non compilé : {}", hash, job.error);
   }
   --g_compile_active;

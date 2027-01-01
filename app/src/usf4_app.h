@@ -20,6 +20,8 @@
 #include "usf4_script_input.h"
 #include "usf4_shader_boot.h"
 #include "usf4_shader_overlay.h"
+
+REXCVAR_DECLARE(bool, usf4_show_fps);
 #include "usf4_snapshot.h"
 
 #if defined(USF4_BUILTIN_CONFIG)
@@ -107,6 +109,7 @@ class Usf4App : public rex::ReXApp {
 
   // Test snapshots of the game image (usf4_snapshot_s), read from the presenter's guest output.
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+    if (REXCVAR_GET(usf4_show_fps)) fps_overlay_ = std::make_unique<Usf4FpsOverlay>(drawer);
     me::native::SetShaderCompileNotifier([this, drawer] {
       app_context().CallInUIThreadDeferred([this, drawer] {
         if (!shader_overlay_) shader_overlay_ = new Usf4ShaderOverlay(drawer, &shader_overlay_);
@@ -115,6 +118,7 @@ class Usf4App : public rex::ReXApp {
   }
 
   Usf4ShaderOverlay* shader_overlay_ = nullptr;
+  std::unique_ptr<Usf4FpsOverlay> fps_overlay_;
 
   void OnPostSetup() override {
     // Every 10 s: how often each active enhancement was used (a log shows they really ran).
@@ -134,6 +138,7 @@ class Usf4App : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    fps_overlay_.reset();
     sa2::capture::Stop();
     usf4::snapshot::Stop();
   }

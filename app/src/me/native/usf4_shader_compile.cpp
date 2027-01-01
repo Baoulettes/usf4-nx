@@ -4,6 +4,7 @@
 #include <glslang/Public/ShaderLang.h>
 #include <SPIRV/GlslangToSpv.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <exception>
@@ -75,7 +76,106 @@ void RenameReserved(std::string& s, std::string_view word, std::string_view to) 
   }
 }
 
+uint32_t Be(const std::vector<uint8_t>& c, size_t at) {
+  return uint32_t(c[at]) << 24 | uint32_t(c[at + 1]) << 16 | uint32_t(c[at + 2]) << 8 | c[at + 3];
+}
+
+struct Program {
+  size_t start = 0;                        // position du microcode dans le conteneur
+  std::vector<uint32_t> words, declared;   // microcode, adresses déclarées (triées)
+};
+
+bool Parse(const std::vector<uint8_t>& c, Program& p) {
+  if (c.size() < 28 || !(c[3] & 1)) return false;
+  const size_t virtual_size = Be(c, 4), header = Be(c, 24);
+  if (virtual_size > c.size() || header + 36 > virtual_size) return false;
+  const size_t offset = Be(c, header), bytes = Be(c, header + 4);
+  if (!bytes || bytes % 4 || offset + bytes > c.size() - virtual_size) return false;
+  p.start = virtual_size + offset;
+  for (size_t i = 0; i < bytes / 4; ++i) p.words.push_back(Be(c, p.start + i * 4));
+  const size_t previous = Be(c, header + 24), count = Be(c, header + 28), at = header + 36 + previous * 4;
+  if (count > 64 || previous > 1024 || at + count * 4 > virtual_size) return false;
+  for (size_t i = 0; i < count; ++i) p.declared.push_back(Be(c, at + i * 4) & 4095);
+  std::sort(p.declared.begin(), p.declared.end());
+  return true;
+}
+
+// Adresses des instructions de lecture de sommet (déroulé des blocs EXEC).
+std::vector<uint32_t> FetchAddresses(const std::vector<uint32_t>& w) {
+  std::vector<uint32_t> result;
+  size_t end = w.size() / 3;
+  for (size_t pair = 0; pair < end; ++pair) {
+    const uint64_t cf[2] = {uint64_t(w[pair * 3]) | uint64_t(w[pair * 3 + 1] & 0xFFFF) << 32,
+                            uint64_t(w[pair * 3 + 1] >> 16) | uint64_t(w[pair * 3 + 2]) << 16};
+    for (const uint64_t c : cf) {
+      const unsigned op = (c >> 44) & 15;
+      if (!((op >= 1 && op <= 6) || op == 13 || op == 14)) continue;
+      const size_t first = c & 4095, count = (c >> 12) & 7;
+      const unsigned sequence = (c >> 16) & 4095;
+      if (first) end = std::min(end, first);
+      for (size_t i = 0; i < count; ++i)
+        if (((sequence >> (i * 2)) & 1) && (first + i) * 3 + 2 < w.size()) result.push_back(uint32_t(first + i));
+    }
+  }
+  std::sort(result.begin(), result.end());
+  result.erase(std::unique(result.begin(), result.end()), result.end());
+  return result;
+}
+
 }  // namespace
+
+bool RepairVertexHeader(const std::vector<uint8_t>& container,
+                        const std::vector<const std::vector<uint8_t>*>& models, std::vector<uint8_t>& repaired) {
+  Program loaded;
+  if (!Parse(container, loaded)) return false;
+  const std::vector<uint32_t> fetches = FetchAddresses(loaded.words);
+  if (fetches.empty()) return false;
+  const std::vector<uint8_t>* best = nullptr;
+  size_t best_different = SIZE_MAX, best_start = 0;
+  for (const std::vector<uint8_t>* model : models) {
+    Program p;
+    if (!Parse(*model, p) || p.words.size() != loaded.words.size() || p.declared != fetches) continue;
+    bool same = true;
+    for (const uint32_t f : fetches)
+      same = same && std::equal(loaded.words.begin() + f * 3, loaded.words.begin() + f * 3 + 3, p.words.begin() + f * 3);
+    if (!same) continue;
+    size_t different = 0;
+    for (size_t i = 0; i < p.words.size(); ++i) different += p.words[i] != loaded.words[i];
+    if (different < best_different) {
+      best = model;
+      best_different = different;
+      best_start = p.start;
+    }
+  }
+  if (!best) return false;
+  repaired = *best;
+  std::memcpy(repaired.data() + best_start, container.data() + loaded.start, loaded.words.size() * 4);
+  return true;
+}
+
+std::vector<uint8_t> WrapRawShader(const std::vector<uint32_t>& microcode, bool vertex) {
+  std::vector<uint32_t> words = {vertex ? 0x102A1101u : 0x102A1100u, 0, uint32_t(microcode.size() * 4),
+                                 0, 0, 0,  // ni table de constantes ni table de définitions
+                                 36, 0, 0,
+                                 // en-tête du shader : position et taille du microcode
+                                 0, uint32_t(microcode.size() * 4), 0x0091000Fu, 0, 0x00080000u,
+                                 vertex ? 0u : (16u << 5), 0};
+  if (vertex) {
+    // Aucune déclaration de sommet. Le chargeur (Read) exige 40 octets d'en-tête pour un vertex shader : sans les
+    // mots de remplissage, il rejetait tous ces conteneurs.
+    words.insert(words.end(), {0, 0, 0, 0, 0, 0});
+  } else {
+    words.push_back(1);  // écrit oC0
+    for (uint32_t r = 0; r < 16; ++r) words.push_back(r << 8);
+  }
+  words[1] = uint32_t(words.size() * 4);
+  words.insert(words.end(), microcode.begin(), microcode.end());
+  std::vector<uint8_t> out;
+  out.reserve(words.size() * 4);
+  for (const uint32_t w : words)
+    out.insert(out.end(), {uint8_t(w >> 24), uint8_t(w >> 16), uint8_t(w >> 8), uint8_t(w)});
+  return out;
+}
 
 std::string AdaptForGlslang(std::string s) {
   // Le fetch indexé lit par adresse 64 bits, que glslang ne sait pas exprimer : son corps est retiré ici, et
@@ -92,7 +192,22 @@ std::string AdaptForGlslang(std::string s) {
              "float2 f = frac(texCoord * getTexture2DDimensions(texObj) + offset - 0.5); "
              "if (isnan(texCoord.x)) f.x = 0.0; if (isnan(texCoord.y)) f.y = 0.0; return f;");
   SelectToTernary(s);
-  return s;
+  // any()/all() sur un seul booléen : DXC l'accepte, glslang en fait un OpAny sur un scalaire (SPIR-V invalide).
+  std::string helpers;
+  for (const std::string f : {"any", "all"}) {
+    const std::string call = f + "(", mine = "usf4_" + f + "(";
+    bool used = false;
+    for (size_t i = 0; (i = s.find(call, i)) != std::string::npos; ++i) {
+      if (i && IsWord(s[i - 1])) continue;
+      s.replace(i, call.size(), mine);
+      used = true;
+    }
+    if (!used) continue;
+    helpers += "bool usf4_" + f + "(bool v) { return v; }\n";
+    for (const char n : {'2', '3', '4'})
+      helpers += "bool usf4_" + f + "(bool" + n + " v) { return " + f + "(v); }\n";
+  }
+  return helpers + s;
 }
 
 void CompilerInit() { glslang::InitializeProcess(); }

@@ -127,6 +127,9 @@ class ShadersNative {
   // USF4 : ajoute un shader compilé en cours de partie. Les pointeurs déjà rendus restent valides.
   // nullptr si le conteneur est illisible ; l'entrée existante s'il est déjà connu.
   const ShaderEntry* Add(std::vector<uint8_t> container, std::vector<uint32_t> spirv);
+  std::vector<sa2::native::Shader> All() const;  // copie du paquet et des ajouts, pour l'écrire
+  // Le programme de l'entrée est-il exactement celui chargé (aux champs de déclaration près, que D3D réécrit) ?
+  static bool IsExact(const ShaderEntry& entry, std::span<const uint32_t> microcode);
   uint32_t Generation() const;  // change à chaque Add (pour vider les mémos « inconnu »)
 
  private:

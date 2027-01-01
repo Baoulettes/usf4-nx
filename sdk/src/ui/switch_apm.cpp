@@ -219,7 +219,11 @@ extern "C" void RexSwitchApmApply(void) {
     return;
   }
 
-  ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+
+  // ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+  ApmPerformanceMode mode = ApmPerformanceMode_Normal;
+
+  /*
   if (R_FAILED(apmGetPerformanceMode(&mode))) {
     std::fprintf(stderr, "[apm] could not read the performance mode; nothing is touched\n");
     return;
@@ -227,7 +231,7 @@ extern "C" void RexSwitchApmApply(void) {
   if (mode != ApmPerformanceMode_Normal) {
     std::fprintf(stderr, "[apm] the console is docked (mode %d): nothing is requested\n", int(mode));
     return;
-  }
+  }*/
 
   uint32_t config_original = 0;
   const bool has_original = R_SUCCEEDED(apmGetPerformanceConfiguration(mode, &config_original));
@@ -249,6 +253,7 @@ extern "C" void RexSwitchApmApply(void) {
    * moving the memory is accepted. The check is the 1.5 s poll, not a single read: a read at 250 ms
    * once said the memory was still at 1331.2, and one second later it was at 1600.
    */
+  /*
   for (const Candidate& c : kCandidate) {
     if (c.mhz != mhz) {
       continue;
@@ -275,6 +280,7 @@ extern "C" void RexSwitchApmApply(void) {
        * Accepted. The watchdog is armed anyway: the system may reimpose the EMC later,
        * on a mode change or when waking from sleep.
        */
+      /*
       g_emc_original.store(emc0, std::memory_order_relaxed);
       std::fprintf(stderr,
                    "[apm] SET configuration 0x%08X (table: GPU %d, EMC %d): GPU %.1f MHz (was "
@@ -287,7 +293,7 @@ extern "C" void RexSwitchApmApply(void) {
     std::fprintf(stderr, "[apm] discarded 0x%08X: GPU %.1f MHz, memory %.1f MHz (%s)\n", c.config,
                  double(gpu1) / 1e6, double(emc1) / 1e6,
                  !gpu_rose ? "the GPU does not reach the requested clock" : "IT MOVES THE MEMORY");
-  }
+  }*/
 
   /*
    * None worked. The memory is not lowered by hand: that was tried eight times with clkrst, all

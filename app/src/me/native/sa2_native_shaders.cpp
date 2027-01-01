@@ -652,7 +652,8 @@ const ShaderEntry* ShadersNative::Identify(bool vertices,
           d.temporal != e.microcode) {
         continue;
       }
-      if (!chosen) {
+      // USF4 : à programme égal, préférer la version reliée par registre (ajoutée pour Direct3D).
+      if (!chosen || (vertices && e.binding_per_register && !chosen->binding_per_register)) {
         chosen = &e;
       }
       ++matches;
@@ -887,6 +888,21 @@ sa2::native::StatsPreload ShadersNative::PreloadSpirv(std::span<const uint64_t> 
 
 const char* UsageName(uint8_t usage) {
   return kUses[usage & 0xF];
+}
+
+std::vector<sa2::native::Shader> ShadersNative::All() const {
+  std::lock_guard<std::recursive_mutex> lock(data_->mutex);
+  std::vector<sa2::native::Shader> all(data_->library.shaders().begin(), data_->library.shaders().end());
+  all.insert(all.end(), data_->added.begin(), data_->added.end());
+  return all;
+}
+
+bool ShadersNative::IsExact(const ShaderEntry& entry, std::span<const uint32_t> microcode) {
+  if (microcode.size() != entry.microcode.size()) return false;
+  std::vector<uint32_t> masked(microcode.begin(), microcode.end());
+  for (const ElementVertex& element : entry.elements)
+    for (size_t j = 0; j < 3; ++j) masked[size_t(element.instruction) * 3 + j] &= kFetchKeeps[j];
+  return masked == entry.microcode;
 }
 
 uint32_t ShadersNative::Generation() const {

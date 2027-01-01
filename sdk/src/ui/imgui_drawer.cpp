@@ -178,6 +178,9 @@ void ImGuiDrawer::Initialize() {
   ImGui::SetCurrentContext(internal_state_);
 
   auto& io = ImGui::GetIO();
+#if REX_PLATFORM_SWITCH
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;  // USF4 : menus utilisables à la manette
+#endif
 
   auto& platform_io = ImGui::GetPlatformIO();
   platform_io.Platform_SetImeDataFn = PlatformSetImeData;

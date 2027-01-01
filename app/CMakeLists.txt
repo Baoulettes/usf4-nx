@@ -240,7 +240,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     endif()
     rexglue_switch_add_nro(usf4
         NAME "Ultra Street Fighter IV"
-        AUTHOR "Thorhax"
-        VERSION "0.7.6"
+        AUTHOR "Thorhax & Baoulettes"
+        VERSION "1.0.0"
         ICON "${USF4_NRO_ICON}")
 endif()

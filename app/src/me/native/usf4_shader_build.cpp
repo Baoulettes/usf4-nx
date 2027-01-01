@@ -186,7 +186,98 @@ void Write(const fs::path& path, const Bytes& data) {
   if (!f) throw std::runtime_error("écriture impossible : " + path.string());
 }
 
+std::filesystem::path With(std::filesystem::path path, const char* suffix) {
+  path += suffix;
+  return path;
+}
+
+// Remplace le paquet et son index ; l'ancien paquet reste en .bak.
+void Replace(const fs::path& package_path, std::vector<sa2::native::Shader> all) {
+  const Bytes package = sa2::native::PackShaders(std::move(all));
+  const Bytes index = sa2::native::IndexShaders(package);
+  const fs::path temporary = With(package_path, ".tmp"), index_path = With(package_path, ".idx"),
+                 backup = With(package_path, ".bak");
+  std::error_code ec;
+  Write(temporary, package);
+  fs::remove(index_path, ec);
+  if (fs::exists(package_path, ec)) {
+    fs::remove(backup, ec);
+    fs::rename(package_path, backup);
+  }
+  fs::rename(temporary, package_path);
+  Write(index_path, index);
+}
+
 }  // namespace
+
+// Enregistrement : taille du conteneur, nombre de mots SPIR-V, somme de contrôle, puis les deux.
+void AppendPending(const fs::path& package, const std::vector<uint8_t>& container,
+                   const std::vector<uint32_t>& spirv) {
+  Bytes body(container);
+  const uint8_t* words = reinterpret_cast<const uint8_t*>(spirv.data());
+  body.insert(body.end(), words, words + spirv.size() * 4);
+  const uint32_t sizes[2] = {uint32_t(container.size()), uint32_t(spirv.size())};
+  const uint64_t check = XXH3_64bits(body.data(), body.size());
+  if (std::FILE* f = std::fopen(With(package, ".new").string().c_str(), "ab")) {
+    std::fwrite(sizes, 1, sizeof(sizes), f);
+    std::fwrite(&check, 1, sizeof(check), f);
+    std::fwrite(body.data(), 1, body.size(), f);
+    std::fclose(f);
+  }
+}
+
+bool SavePackage(const fs::path& package, std::vector<sa2::native::Shader> shaders, std::string& error) try {
+  Replace(package, std::move(shaders));
+  std::error_code ec;
+  fs::remove(With(package, ".new"), ec);
+  return true;
+} catch (const std::exception& e) {
+  error = e.what();
+  return false;
+}
+
+void MergePending(const fs::path& package, const Log& log) try {
+  {  // coupure pendant un remplacement : reprendre la copie de secours
+    std::error_code restore;
+    if (!fs::exists(package, restore) && fs::exists(With(package, ".bak"), restore))
+      fs::rename(With(package, ".bak"), package);
+  }
+  const fs::path pending = With(package, ".new");
+  std::error_code ec;
+  if (!fs::exists(pending, ec)) return;
+  sa2::native::LibraryShaders old;
+  if (fs::exists(package, ec)) old.Load(package);
+  std::vector<sa2::native::Shader> all(old.shaders().begin(), old.shaders().end());
+  std::set<Bytes> known;
+  size_t added = 0;
+  {
+    std::ifstream f(pending, std::ios::binary);
+    uint32_t sizes[2];
+    uint64_t check;
+    while (f.read(reinterpret_cast<char*>(sizes), sizeof(sizes)) && f.read(reinterpret_cast<char*>(&check), 8)) {
+      if (sizes[0] < 28 || sizes[0] > kOverlap || !sizes[1] || sizes[1] > (1u << 22)) break;
+      Bytes body(sizes[0] + size_t(sizes[1]) * 4);
+      // Un dernier enregistrement coupé (console éteinte) est ignoré.
+      if (!f.read(reinterpret_cast<char*>(body.data()), std::streamsize(body.size())) ||
+          XXH3_64bits(body.data(), body.size()) != check)
+        break;
+      sa2::native::Shader s;
+      s.original.assign(body.begin(), body.begin() + sizes[0]);
+      if (old.Search(s.original) || !known.insert(s.original).second) continue;
+      s.spirv.resize(sizes[1]);
+      std::memcpy(s.spirv.data(), body.data() + sizes[0], size_t(sizes[1]) * 4);
+      s.fingerprint = XXH3_64bits(s.original.data(), s.original.size());
+      s.vertices = (s.original[3] & 1) != 0;
+      all.push_back(std::move(s));
+      ++added;
+    }
+  }
+  if (added) Replace(package, std::move(all));
+  fs::remove(pending, ec);
+  log(std::to_string(added) + " shaders ajoutés à " + package.string());
+} catch (const std::exception& e) {
+  log(std::string("fusion impossible : ") + e.what());
+}
 
 void UpdatePackage(const BuildPaths& paths, const Log& log) try {
   std::error_code ec;
@@ -221,21 +312,7 @@ void UpdatePackage(const BuildPaths& paths, const Log& log) try {
 
   std::vector<sa2::native::Shader> all(old.shaders().begin(), old.shaders().end());
   all.insert(all.end(), std::make_move_iterator(job.done.begin()), std::make_move_iterator(job.done.end()));
-  const Bytes package = sa2::native::PackShaders(std::move(all));
-  const Bytes index = sa2::native::IndexShaders(package);
-
-  fs::path temporary = paths.package, index_path = paths.package, backup = paths.package;
-  temporary += ".tmp";
-  index_path += ".idx";
-  backup += ".bak";
-  Write(temporary, package);
-  fs::remove(index_path, ec);
-  if (exists) {
-    fs::remove(backup, ec);
-    fs::rename(paths.package, backup);
-  }
-  fs::rename(temporary, paths.package);
-  Write(index_path, index);
+  Replace(paths.package, std::move(all));
   log("paquet écrit : " + paths.package.string());
 } catch (const std::exception& e) {
   log(std::string("abandon : ") + e.what());
