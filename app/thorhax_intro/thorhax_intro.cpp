@@ -5,8 +5,8 @@
 //   video is MPEG-1 (thorhax_intro.mpg, decoded by pl_mpeg) and the sound raw 48 kHz stereo PCM (thorhax_intro.pcm),
 //   both linked into the executable; make_intro.sh makes them from the source video. A decode thread on core 1 keeps a
 //   few frames ahead in a small queue. The player thread (core 2) shows the frame due at the audio clock (samples
-//   audout has played), converting it to RGBA straight into a linear libnx framebuffer; a frame that is already late
-//   is dropped rather than shown late. Afterwards the framebuffer and audout are closed and the output is released:
+//   audout has played), converting it to RGBA into a Vulkan buffer copied to its own swapchain; a frame that is already late
+//   is dropped rather than shown late. Afterwards the swapchain and audout are closed and the output is released:
 //   the game's window gets its Vulkan swapchain and its audio output opens the device.
 
 #include "thorhax_intro.h"
@@ -23,6 +23,7 @@
 #include <memory>
 
 #include <rex/logging.h>
+#include <rex/ui/vulkan/device.h>
 
 #include <switch.h>
 
@@ -226,20 +227,201 @@ struct Audio {
   }
 };
 
-// Fills the whole (linear) framebuffer with opaque black and shows it. pl_mpeg's RGBA conversion leaves the alpha
-// bytes alone, so this also makes every later frame opaque.
-void ShowBlack(Framebuffer& fb) {
-  u32 stride = 0;
-  auto* pixels = static_cast<u8*>(framebufferBegin(&fb, &stride));
-  for (u32 row = 0; row < kHeight; ++row) {
-    auto* line = reinterpret_cast<u32*>(pixels + size_t(row) * stride);
-    std::fill(line, line + kWidth, 0xFF000000u);
+// Draws the frames with the game's Vulkan device: CPU RGBA buffer -> swapchain image (no shaders). Its own surface
+// and swapchain on the default window, which the game leaves free while the output is held.
+struct Screen {
+  rex::ui::vulkan::VulkanDevice* dev = nullptr;
+  VkSurfaceKHR surface = VK_NULL_HANDLE;
+  VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+  static constexpr uint32_t kMaxImages = 8;
+  VkImage images[kMaxImages]{};
+  VkSemaphore done[kMaxImages]{};
+  uint32_t count = 0;
+  VkSemaphore acquired = VK_NULL_HANDLE;
+  VkFence fence = VK_NULL_HANDLE;
+  VkCommandPool pool = VK_NULL_HANDLE;
+  VkCommandBuffer cb = VK_NULL_HANDLE;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  uint8_t* pixels = nullptr;
+
+  bool Open(rex::ui::vulkan::VulkanDevice* device) {
+    dev = device;
+    const auto& ifn = dev->vulkan_instance()->functions();
+    const auto& dfn = dev->functions();
+    const VkInstance instance = dev->vulkan_instance()->instance();
+    const VkPhysicalDevice physical = dev->physical_device();
+    const VkDevice vk = dev->device();
+    const uint32_t family = dev->queue_family_graphics_compute();
+
+    VkViSurfaceCreateInfoNN surface_info{VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN};
+    surface_info.window = nwindowGetDefault();
+    if (ifn.vkCreateViSurfaceNN(instance, &surface_info, nullptr, &surface) != VK_SUCCESS) return false;
+    VkBool32 supported = VK_FALSE;
+    VkSurfaceCapabilitiesKHR caps{};
+    if (ifn.vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &supported) != VK_SUCCESS || !supported ||
+        ifn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps) != VK_SUCCESS ||
+        !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+      return false;
+    }
+
+    VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    info.surface = surface;
+    info.minImageCount = std::max(2u, caps.minImageCount);
+    info.imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    info.imageExtent = {kWidth, kHeight};
+    info.imageArrayLayers = 1;
+    info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.preTransform = caps.currentTransform;
+    info.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+                              ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                              : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    info.clipped = VK_TRUE;
+    if (dfn.vkCreateSwapchainKHR(vk, &info, nullptr, &swapchain) != VK_SUCCESS) return false;
+    count = kMaxImages;
+    if (dfn.vkGetSwapchainImagesKHR(vk, swapchain, &count, images) != VK_SUCCESS) return false;
+
+    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = VkDeviceSize(kWidth) * kHeight * 4;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (dfn.vkCreateBuffer(vk, &buffer_info, nullptr, &buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements need{};
+    dfn.vkGetBufferMemoryRequirements(vk, buffer, &need);
+    VkPhysicalDeviceMemoryProperties props{};
+    ifn.vkGetPhysicalDeviceMemoryProperties(physical, &props);
+    constexpr VkMemoryPropertyFlags kWanted =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = 0;
+    while (type < props.memoryTypeCount &&
+           (!(need.memoryTypeBits & (1u << type)) || (props.memoryTypes[type].propertyFlags & kWanted) != kWanted)) {
+      ++type;
+    }
+    if (type == props.memoryTypeCount) return false;
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = need.size;
+    alloc.memoryTypeIndex = type;
+    void* mapped = nullptr;
+    if (dfn.vkAllocateMemory(vk, &alloc, nullptr, &memory) != VK_SUCCESS ||
+        dfn.vkBindBufferMemory(vk, buffer, memory, 0) != VK_SUCCESS ||
+        dfn.vkMapMemory(vk, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+      return false;
+    }
+    pixels = static_cast<uint8_t*>(mapped);
+    // Opaque alpha once: pl_mpeg's RGBA conversion leaves the alpha bytes alone.
+    std::fill_n(reinterpret_cast<uint32_t*>(pixels), size_t(kWidth) * kHeight, 0xFF000000u);
+
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_info.queueFamilyIndex = family;
+    if (dfn.vkCreateCommandPool(vk, &pool_info, nullptr, &pool) != VK_SUCCESS) return false;
+    VkCommandBufferAllocateInfo cb_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cb_info.commandPool = pool;
+    cb_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_info.commandBufferCount = 1;
+    if (dfn.vkAllocateCommandBuffers(vk, &cb_info, &cb) != VK_SUCCESS) return false;
+    VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    if (dfn.vkCreateSemaphore(vk, &semaphore_info, nullptr, &acquired) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (dfn.vkCreateSemaphore(vk, &semaphore_info, nullptr, &done[i]) != VK_SUCCESS) return false;
+    }
+    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    return dfn.vkCreateFence(vk, &fence_info, nullptr, &fence) == VK_SUCCESS;
   }
-  framebufferEnd(&fb);
-}
+
+  // Waits until the previous copy has finished: the buffer is free to write again.
+  bool Wait() {
+    return dev->functions().vkWaitForFences(dev->device(), 1, &fence, VK_TRUE, 1'000'000'000) == VK_SUCCESS;
+  }
+
+  // Presents what is in the buffer.
+  bool Present() {
+    const auto& dfn = dev->functions();
+    uint32_t index = 0;
+    const VkResult got = dfn.vkAcquireNextImageKHR(dev->device(), swapchain, 1'000'000'000, acquired,
+                                                   VK_NULL_HANDLE, &index);
+    if (got != VK_SUCCESS && got != VK_SUBOPTIMAL_KHR) return false;
+
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (dfn.vkBeginCommandBuffer(cb, &begin) != VK_SUCCESS) return false;
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = images[index];
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dfn.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {kWidth, kHeight, 1};
+    dfn.vkCmdCopyBufferToImage(cb, buffer, images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = 0;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    dfn.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &barrier);
+    if (dfn.vkEndCommandBuffer(cb) != VK_SUCCESS) return false;
+
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &acquired;
+    submit.pWaitDstStageMask = &stage;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cb;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &done[index];
+    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    present.waitSemaphoreCount = 1;
+    present.pWaitSemaphores = &done[index];
+    present.swapchainCount = 1;
+    present.pSwapchains = &swapchain;
+    present.pImageIndices = &index;
+
+    dfn.vkResetFences(dev->device(), 1, &fence);
+    // The queue is shared with the booting game.
+    const auto queue = dev->AcquireQueue(dev->queue_family_graphics_compute(), 0);
+    if (dfn.vkQueueSubmit(queue.queue(), 1, &submit, fence) != VK_SUCCESS) return false;
+    const VkResult shown = dfn.vkQueuePresentKHR(queue.queue(), &present);
+    return shown == VK_SUCCESS || shown == VK_SUBOPTIMAL_KHR;
+  }
+
+  void Close() {
+    if (!dev) return;
+    const auto& dfn = dev->functions();
+    const VkDevice vk = dev->device();
+    {
+      const auto queue = dev->AcquireQueue(dev->queue_family_graphics_compute(), 0);
+      // Not in the SDK's function table. It also covers the last present.
+      const auto wait_idle = reinterpret_cast<PFN_vkQueueWaitIdle>(
+          dev->vulkan_instance()->functions().vkGetDeviceProcAddr(vk, "vkQueueWaitIdle"));
+      if (wait_idle) wait_idle(queue.queue());
+    }
+    // Every vkDestroy* accepts a null handle.
+    dfn.vkDestroyFence(vk, fence, nullptr);
+    dfn.vkDestroySemaphore(vk, acquired, nullptr);
+    for (VkSemaphore semaphore : done) dfn.vkDestroySemaphore(vk, semaphore, nullptr);
+    dfn.vkDestroyCommandPool(vk, pool, nullptr);
+    dfn.vkDestroyBuffer(vk, buffer, nullptr);
+    dfn.vkFreeMemory(vk, memory, nullptr);
+    if (swapchain) dfn.vkDestroySwapchainKHR(vk, swapchain, nullptr);
+    if (surface) {
+      dev->vulkan_instance()->functions().vkDestroySurfaceKHR(dev->vulkan_instance()->instance(), surface, nullptr);
+    }
+    dev = nullptr;
+  }
+};
 
 // The intro's own thread: everything from opening the framebuffer to giving the output back.
-void PlayerMain(void*) {
+void PlayerMain(void* arg) {
+  auto* device = static_cast<rex::ui::vulkan::VulkanDevice*>(arg);
   const u64 started = armGetSystemTick();
   auto seconds_since = [](u64 tick) { return double(armTicksToNs(armGetSystemTick() - tick)) / 1e9; };
 
@@ -268,28 +450,21 @@ void PlayerMain(void*) {
     slot.cr = std::make_unique<uint8_t[]>(luma / 4);
   }
 
-  Framebuffer fb{};
-  Result rc = framebufferCreate(&fb, nwindowGetDefault(), kWidth, kHeight, PIXEL_FORMAT_RGBA_8888, 2);
-  if (R_SUCCEEDED(rc)) {
-    rc = framebufferMakeLinear(&fb);
-    if (R_FAILED(rc)) {
-      framebufferClose(&fb);
-    }
-  }
-  if (R_FAILED(rc)) {
-    REXLOG_WARN("intro: no framebuffer: 0x{:08X}", rc);
+  Screen screen;
+  if (!screen.Open(device)) {
+    REXLOG_WARN("intro: no Vulkan swapchain");
+    screen.Close();
     plm_destroy(decoder->plm);
     RexSwitchReleaseOutput();
     return;
   }
-  ShowBlack(fb);
 
   hidInitialize();
   padConfigureInput(8, HidNpadStyleSet_NpadStandard);
   PadState pad{};
   padInitializeAny(&pad);
 
-  rc = threadCreate(&decoder->thread, DecodeMain, decoder.get(), nullptr, 0x20000, kThreadPriority, kDecodeCore);
+  Result rc = threadCreate(&decoder->thread, DecodeMain, decoder.get(), nullptr, 0x20000, kThreadPriority, kDecodeCore);
   if (R_SUCCEEDED(rc)) {
     rc = threadStart(&decoder->thread);
     if (R_FAILED(rc)) {
@@ -298,7 +473,7 @@ void PlayerMain(void*) {
   }
   if (R_FAILED(rc)) {
     REXLOG_WARN("intro: no decode thread: 0x{:08X}", rc);
-    framebufferClose(&fb);
+    screen.Close();
     plm_destroy(decoder->plm);
     RexSwitchReleaseOutput();
     return;
@@ -343,10 +518,15 @@ void PlayerMain(void*) {
     if (next < ready && next <= due && appletGetFocusState() == AppletFocusState_InFocus) {
       const uint32_t pick = std::min(due, ready - 1);
       dropped += pick - next;
-      u32 stride = 0;
-      auto* pixels = static_cast<u8*>(framebufferBegin(&fb, &stride));
-      plm_frame_to_rgba(&decoder->slots[pick % kSlots].frame, pixels, int(stride));
-      framebufferEnd(&fb);
+      if (!screen.Wait()) {
+        ending = "stopped: the GPU did not answer";
+        break;
+      }
+      plm_frame_to_rgba(&decoder->slots[pick % kSlots].frame, screen.pixels, int(kWidth * 4));
+      if (!screen.Present()) {
+        ending = "stopped: present failed";
+        break;
+      }
       ++shown;
       decoder->read.store(pick + 1, std::memory_order_release);
       continue;
@@ -365,8 +545,7 @@ void PlayerMain(void*) {
   threadWaitForExit(&decoder->thread);
   threadClose(&decoder->thread);
   audio.Close();
-  ShowBlack(fb);
-  framebufferClose(&fb);
+  screen.Close();
   plm_destroy(decoder->plm);
   // The game's swapchain and audio from here on.
   RexSwitchReleaseOutput();
@@ -383,10 +562,10 @@ Thread g_player{};
 
 }  // namespace
 
-void Start() {
+void Start(rex::ui::vulkan::VulkanDevice* device) {
   // Before anything can open the window or the audio device.
   RexSwitchHoldOutput();
-  Result rc = threadCreate(&g_player, PlayerMain, nullptr, nullptr, 0x20000, kThreadPriority, kPlayerCore);
+  Result rc = threadCreate(&g_player, PlayerMain, device, nullptr, 0x20000, kThreadPriority, kPlayerCore);
   if (R_SUCCEEDED(rc)) {
     rc = threadStart(&g_player);
   }
@@ -402,7 +581,7 @@ void Start() {
 
 namespace thorhax::intro {
 
-void Start() {}
+void Start(rex::ui::vulkan::VulkanDevice*) {}
 
 }  // namespace thorhax::intro
 

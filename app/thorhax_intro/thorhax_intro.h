@@ -3,14 +3,15 @@
 
 #pragma once
 
+namespace rex::ui::vulkan {
+class VulkanDevice;
+}
+
 namespace thorhax::intro {
 
-// Starts the intro on its own threads and returns at once, so the game boots while it plays. It draws on the default
-// window with a CPU framebuffer and plays its sound through audout, holding the SDK's output (RexSwitchHoldOutput) until
-// it ends: meanwhile the game runs unseen, unheard and with untouched controllers. Call it on the main thread before
-// anything opens the window or the audio device (at the start of ReXApp::OnPreSetup, before the graphics system is
-// created). The first kUnskippableSeconds cannot be skipped; after that any button ends it. - and + together end it at
-// any time.
-void Start();
+// Starts the intro on its own threads and returns at once, so the game boots while it plays. It draws with the game's
+// Vulkan device into its own swapchain on the default window, holding the SDK's output until it ends. Call it on the
+// main thread once the device exists and before the game's window is opened.
+void Start(rex::ui::vulkan::VulkanDevice* device);
 
 }  // namespace thorhax::intro

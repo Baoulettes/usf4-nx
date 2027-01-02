@@ -90,9 +90,6 @@ static void EarlyGpuOpen() {
 #endif
 
 int main(int argc, char* argv[]) {
-#if defined(__SWITCH2__)
-  EarlyGpuOpen();
-#endif
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();

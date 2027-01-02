@@ -10,6 +10,7 @@
 #include <rex/system/guest_translate_switch2.h>
 #include "cpu/sa2_enhancements.h"
 #include "me_native_system.h"
+#include "thorhax_intro.h"  // app/thorhax_intro
 #include "native/usf4_shader_build.h"
 #include "native/usf4_shader_compile.h"
 #include <shared_mutex>
@@ -1180,6 +1181,8 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       return X_STATUS_UNSUCCESSFUL;
     }
     REXLOG_INFO("[native] native graphics system: no Xenos emulation");
+    // The intro video, while the game boots behind it (the window is not open yet).
+    thorhax::intro::Start(provider_->vulkan_device());
     return X_STATUS_SUCCESS;
   }
 

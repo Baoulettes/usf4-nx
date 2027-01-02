@@ -5,13 +5,10 @@
 [sa2-nx](https://github.com/Thorhax/usf4-nx) (`Thorhax/usf4-nx`).
 
 # Todo :
-1. Fix thorhax_intro not playing.
-2. Shader compilation in runtime.
-3. Optimisation to achieve 60 fps at 1080p (right now it is playable but in few stage it has tiny slowdown).
-4. Switch button prompt.
-5. Configuration management (language change for exemple).
-6. Remove menu entry that not needed (like check storage/upload to youtube with a configration toggle).
-7. Reduce NRO file size.
+1. Optimisation to achieve 60 fps at 1080p (right now it is playable but in few stage it has tiny slowdown).
+2. Switch button prompt.
+3. Configuration management (language change for exemple).
+4. Remove menu entry that not needed (like check storage/upload to youtube with a configration toggle).
 
 # usf4-nx 2
 
